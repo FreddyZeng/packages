@@ -29,6 +29,35 @@ CRON_FILE=/etc/crontabs/root
 DUMP_FILE=/etc/mosdns/cache.dump
 DUMP_FILE_DEFAULT=/usr/share/mosdns/cache.dump
 MOSDNS_SCRIPT=/usr/share/mosdns/mosdns.sh
+MOSDNS_LOCK=/var/lock/mosdns_init.lock
+BOOT_DIAG_LOG=/var/log/boot_net_diag.log
+
+mosdns_diag_log() {
+	local up
+	up=$(awk '{print $1}' /proc/uptime 2>/dev/null || echo "0")
+	mkdir -p /var/log 2>/dev/null
+	echo "[$(date '+%Y-%m-%d %H:%M:%S')][+${up}s][mosdns-init] $*" >> "$BOOT_DIAG_LOG" 2>/dev/null
+	logger -t mosdns-init "$*" 2>/dev/null || true
+}
+
+mosdns_lock() {
+	local wait_sec=0
+	mkdir -p /var/lock 2>/dev/null
+	exec 9>"$MOSDNS_LOCK"
+	while ! flock -xn 9 2>/dev/null; do
+		wait_sec=$((wait_sec + 1))
+		if [ "$wait_sec" -ge 30 ]; then
+			mosdns_diag_log "WARN: failed to acquire lock $MOSDNS_LOCK within 30s"
+			return 1
+		fi
+		sleep 1
+	done
+	return 0
+}
+
+mosdns_unlock() {
+	flock -u 9 2>/dev/null || true
+}
 
 get_config() {
 	config_get enabled $1 enabled 0
@@ -693,29 +722,42 @@ service_triggers() {
 
 restore_setting() {
 	rm -f /etc/mosdns/redirect.lock
-	sed -i "/list server/d" /etc/config/dhcp
+	uci -q del dhcp.@dnsmasq[0].server
 	uci set dhcp.@dnsmasq[0].noresolv='0'
-	uci del dhcp.@dnsmasq[0].cachesize
+	uci -q del dhcp.@dnsmasq[0].cachesize
 	uci commit dhcp
+	mosdns_diag_log "restore_setting: restored dnsmasq upstream settings"
 }
 
 redirect_setting() {
+	local target_port target_server cur_server cur_noresolv cur_rebind cur_cachesize changed=0
 	if [ "${CONF}" = "/var/etc/mosdns.json" ]; then
-		sed -i "/list server/d" /etc/config/dhcp
-		uci add_list dhcp.@dnsmasq[0].server="127.0.0.1#$listen_port"
-		uci set dhcp.@dnsmasq[0].rebind_protection='0'
-		uci set dhcp.@dnsmasq[0].noresolv="1"
-		uci set dhcp.@dnsmasq[0].cachesize='0'
-		uci commit dhcp
+		target_port="$listen_port"
 	else
-		sed -i "/list server/d" /etc/config/dhcp
-		uci add_list dhcp.@dnsmasq[0].server="127.0.0.1#$(awk -F'[:" ]+' '/^\s+listen:/{for(i=1;i<=NF;i++){if($i~/^[0-9]+$/){print $i;exit}}}' $CONF)"
+		target_port="$(awk -F'[:" ]+' '/^\s+listen:/{for(i=1;i<=NF;i++){if($i~/^[0-9]+$/){print $i;exit}}}' "$CONF")"
+		[ -n "$target_port" ] || target_port="$listen_port"
+	fi
+	target_server="127.0.0.1#$target_port"
+	cur_server="$(uci -q get dhcp.@dnsmasq[0].server)"
+	cur_noresolv="$(uci -q get dhcp.@dnsmasq[0].noresolv)"
+	cur_rebind="$(uci -q get dhcp.@dnsmasq[0].rebind_protection)"
+	cur_cachesize="$(uci -q get dhcp.@dnsmasq[0].cachesize)"
+
+	if [ "$cur_server" != "$target_server" ] || [ "$cur_noresolv" != "1" ] || \
+	   [ "$cur_rebind" != "0" ] || [ "$cur_cachesize" != "0" ]; then
+		uci -q del dhcp.@dnsmasq[0].server
+		uci add_list dhcp.@dnsmasq[0].server="$target_server"
 		uci set dhcp.@dnsmasq[0].rebind_protection='0'
 		uci set dhcp.@dnsmasq[0].noresolv="1"
 		uci set dhcp.@dnsmasq[0].cachesize='0'
 		uci commit dhcp
+		changed=1
+		mosdns_diag_log "redirect_setting: updated dnsmasq server=$target_server (prev=$cur_server)"
+	else
+		mosdns_diag_log "redirect_setting: dnsmasq already points to $target_server, skip uci commit"
 	fi
 	touch /etc/mosdns/redirect.lock
+	return $changed
 }
 
 reload_dnsmasq() {
@@ -723,6 +765,7 @@ reload_dnsmasq() {
 }
 
 reload_service() {
+	mosdns_diag_log "reload_service invoked"
 	stop
 	sleep 1
 	start
@@ -744,23 +787,47 @@ v2dat_dump() {
 }
 
 start_service() {
+	mosdns_lock || return 1
 	config_load "mosdns"
 	config_foreach get_config "mosdns"
-	[ $enabled -ne 1 ] && return 1
+	if [ "$enabled" -ne 1 ]; then
+		mosdns_diag_log "start_service: mosdns disabled (enabled=$enabled)"
+		mosdns_unlock
+		return 1
+	fi
 	delcron ; setcron
-	:> $($MOSDNS_SCRIPT logfile)
-	echo "[INIT-B006-①] mosdns service starting (START=90) to ensure DNS is ready before Proxy" >> $($MOSDNS_SCRIPT logfile)
+	local mosdns_log
+	mosdns_log="$($MOSDNS_SCRIPT logfile)"
+	[ -n "$mosdns_log" ] || mosdns_log="/var/log/mosdns.log"
+	mkdir -p "$(dirname "$mosdns_log")" 2>/dev/null
+	# Preserve previous log on restart/boot so failure context is never lost
+	if [ -s "$mosdns_log" ]; then
+		local log_size
+		log_size=$(wc -c < "$mosdns_log" 2>/dev/null || echo 0)
+		if [ "$log_size" -gt 65536 ]; then
+			mv -f "$mosdns_log" "${mosdns_log}.prev" 2>/dev/null || true
+		fi
+	fi
+	echo "========== [$(date '+%Y-%m-%d %H:%M:%S')] mosdns start ==========" >> "$mosdns_log"
+	echo "[INIT-B006-①] mosdns service starting (START=90) to ensure DNS is ready before Proxy" >> "$mosdns_log"
+	mosdns_diag_log "start_service: begin (conf=$CONF port=$listen_port redirect=$redirect custom_local_dns=$custom_local_dns)"
 	if [ "${log_level}" = "error" ] || [ "${log_level}" = "warn" ]; then
 		v2dat_dump > /dev/null 2>&1
 	else
-		v2dat_dump >> $($MOSDNS_SCRIPT logfile) 2>&1
+		v2dat_dump >> "$mosdns_log" 2>&1
 	fi
-	[ "${CONF}" = "/var/etc/mosdns.json" ] && generate_config
+	local v2dat_rc=$?
+	if [ "${CONF}" = "/var/etc/mosdns.json" ]; then
+		generate_config
+		mosdns_diag_log "start_service: generated /var/etc/mosdns.json (v2dat_rc=$v2dat_rc local_dns=[$local_dns] remote_dns=[$remote_dns])"
+	fi
 
 	# Ensure essential geo databases exist before starting to prevent respawn loops
 	if [ "${CONF}" = "/var/etc/mosdns.json" ]; then
 		if [ ! -s "/var/mosdns/geoip_cn.txt" ] || [ ! -s "/var/mosdns/geosite_cn.txt" ]; then
-			echo "[INIT-B001-①] ❌ Error - GeoIP/GeoSite data missing or empty. Aborting start to prevent respawn loop." >> $($MOSDNS_SCRIPT logfile)
+			echo "[INIT-B001-①] ❌ Error - GeoIP/GeoSite data missing or empty. Aborting start to prevent respawn loop." >> "$mosdns_log"
+			mosdns_diag_log "ERROR: geoip_cn.txt or geosite_cn.txt missing/empty; aborting mosdns start"
+			mosdns_unlock
 			return 1
 		fi
 	fi
@@ -773,11 +840,18 @@ start_service() {
 	procd_append_param command -d "/etc/mosdns"
 	procd_set_param stdout 1
 	procd_set_param stderr 1
-	procd_set_param respawn
+	procd_set_param respawn 3600 5 10
 	procd_close_instance mosdns
-	[ "$redirect" -ne 1 ] && [ -f "/etc/mosdns/redirect.lock" ] && restore_setting
-	[ "$redirect" -eq 1 ] && redirect_setting
-	reload_dnsmasq
+	if [ "$redirect" -ne 1 ] && [ -f "/etc/mosdns/redirect.lock" ]; then
+		restore_setting
+		reload_dnsmasq
+	elif [ "$redirect" -eq 1 ]; then
+		redirect_setting
+		if [ $? -eq 1 ] || ! pgrep -x dnsmasq >/dev/null 2>&1; then
+			reload_dnsmasq
+		fi
+	fi
+	mosdns_diag_log "start_service: procd instance registered (port=$listen_port)"
 	# Update Adlist
 	update_list=0
 	if [ "$adblock" -eq 1 ]; then
@@ -796,13 +870,19 @@ start_service() {
 			update_list=1
 		fi
 	fi
-	[ "$update_list" -eq 1 ] && $MOSDNS_SCRIPT adlist_update &> /dev/null &
+	[ "$update_list" -eq 1 ] && $MOSDNS_SCRIPT adlist_update >/dev/null 2>&1 9>&- &
+	mosdns_unlock
 }
 
 stop_service() {
+	mosdns_lock || true
 	config_load "mosdns"
 	config_foreach get_config "mosdns"
-	[ "$enabled" -eq "0" ] && [ -f "/etc/mosdns/redirect.lock" ] && restore_setting
-	reload_dnsmasq
+	mosdns_diag_log "stop_service: enabled=$enabled"
+	if [ "$enabled" -eq "0" ] && [ -f "/etc/mosdns/redirect.lock" ]; then
+		restore_setting
+		reload_dnsmasq
+	fi
 	delcron
+	mosdns_unlock
 }

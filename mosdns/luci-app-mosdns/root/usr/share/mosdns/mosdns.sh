@@ -68,19 +68,28 @@ get_curl_resolve_args() {
 }
 
 interface_dns() (
-    if [ "$(uci -q get mosdns.config.custom_local_dns)" = 1 ]; then
-        uci -q get mosdns.config.local_dns
+    dns_list=""
+    if [ "$(uci -q get mosdns.config.custom_local_dns)" = "1" ]; then
+        dns_list="$(uci -q get mosdns.config.local_dns)"
     else
         peerdns=$(uci -q get network.wan.peerdns)
         proto=$(uci -q get network.wan.proto)
-        if [ "$peerdns" = 0 ] || [ "$proto" = "static" ]; then
-            uci -q get network.wan.dns
+        if [ "$peerdns" = "0" ] || [ "$proto" = "static" ]; then
+            dns_list="$(uci -q get network.wan.dns)"
         else
-            interface_status=$(ubus call network.interface.wan status)
-            echo $interface_status | jsonfilter -e "@['dns-server'][0]"
-            echo $interface_status | jsonfilter -e "@['dns-server'][1]"
+            interface_status=$(ubus call network.interface.wan status 2>/dev/null)
+            if [ -n "$interface_status" ]; then
+                dns0=$(echo "$interface_status" | jsonfilter -e "@['dns-server'][0]" 2>/dev/null)
+                dns1=$(echo "$interface_status" | jsonfilter -e "@['dns-server'][1]" 2>/dev/null)
+                [ -n "$dns0" ] && dns_list="$dns0"
+                [ -n "$dns1" ] && dns_list="${dns_list:+$dns_list }$dns1"
+            fi
         fi
-        [ $? -ne 0 ] && echo "119.29.29.29 223.5.5.5"
+    fi
+    if [ -n "$dns_list" ]; then
+        echo "$dns_list"
+    else
+        echo "119.29.29.29 223.5.5.5"
     fi
 )
 
@@ -242,22 +251,40 @@ v2dat_dump() {
     configfile=$(uci -q get mosdns.config.configfile)
     streaming_media=$(uci -q get mosdns.config.custom_stream_media_dns)
     mkdir -p /var/mosdns
-    rm -f /var/mosdns/geo*.txt
+    # Atomic staging directory prevents deleting/truncating live /var/mosdns/geo*.txt
+    # while a running mosdns instance or concurrent reload reads them.
+    local stage_dir="/var/mosdns/.stage.$$"
+    rm -rf "$stage_dir"
+    mkdir -p "$stage_dir" || return 1
     if [ "$configfile" = "/var/etc/mosdns.json" ]; then
         # default config
-        v2dat unpack geoip -o /var/mosdns -f cn $v2dat_dir/geoip.dat
-        v2dat unpack geosite -o /var/mosdns -f cn -f apple -f 'geolocation-!cn' $v2dat_dir/geosite.dat
-        [ "$adblock" = 1 ] && [ $(echo $ad_source | grep -c geosite.dat) -ge '1' ] && v2dat unpack geosite -o /var/mosdns -f category-ads-all $v2dat_dir/geosite.dat
-        [ "$streaming_media" = 1 ] && v2dat unpack geosite -o /var/mosdns -f netflix -f disney -f hulu $v2dat_dir/geosite.dat || \
-        touch /var/mosdns/geosite_disney.txt ; touch /var/mosdns/geosite_netflix.txt ; touch /var/mosdns/geosite_hulu.txt
+        v2dat unpack geoip -o "$stage_dir" -f cn "$v2dat_dir/geoip.dat"
+        v2dat unpack geosite -o "$stage_dir" -f cn -f apple -f 'geolocation-!cn' "$v2dat_dir/geosite.dat"
+        [ "$adblock" = 1 ] && [ $(echo "$ad_source" | grep -c geosite.dat) -ge '1' ] && v2dat unpack geosite -o "$stage_dir" -f category-ads-all "$v2dat_dir/geosite.dat"
+        if [ "$streaming_media" = 1 ]; then
+            v2dat unpack geosite -o "$stage_dir" -f netflix -f disney -f hulu "$v2dat_dir/geosite.dat"
+        else
+            touch "$stage_dir/geosite_disney.txt" "$stage_dir/geosite_netflix.txt" "$stage_dir/geosite_hulu.txt"
+        fi
     else
         # custom config
-        v2dat unpack geoip -o /var/mosdns -f cn $v2dat_dir/geoip.dat
-        v2dat unpack geosite -o /var/mosdns -f cn -f 'geolocation-!cn' $v2dat_dir/geosite.dat
+        v2dat unpack geoip -o "$stage_dir" -f cn "$v2dat_dir/geoip.dat"
+        v2dat unpack geosite -o "$stage_dir" -f cn -f 'geolocation-!cn' "$v2dat_dir/geosite.dat"
         geoip_tags=$(uci -q get mosdns.config.geoip_tags)
         geosite_tags=$(uci -q get mosdns.config.geosite_tags)
-        [ -n "$geoip_tags" ] && v2dat unpack geoip -o /var/mosdns $(echo $geoip_tags | sed -r 's/\S+/-f &/g') $v2dat_dir/geoip.dat
-        [ -n "$geosite_tags" ] && v2dat unpack geosite -o /var/mosdns $(echo $geosite_tags | sed -r 's/\S+/-f &/g') $v2dat_dir/geosite.dat
+        [ -n "$geoip_tags" ] && v2dat unpack geoip -o "$stage_dir" $(echo "$geoip_tags" | sed -r 's/\S+/-f &/g') "$v2dat_dir/geoip.dat"
+        [ -n "$geosite_tags" ] && v2dat unpack geosite -o "$stage_dir" $(echo "$geosite_tags" | sed -r 's/\S+/-f &/g') "$v2dat_dir/geosite.dat"
+    fi
+    if [ -s "$stage_dir/geoip_cn.txt" ] && [ -s "$stage_dir/geosite_cn.txt" ]; then
+        for f in "$stage_dir"/*.txt; do
+            [ -e "$f" ] && mv -f "$f" /var/mosdns/
+        done
+        rm -rf "$stage_dir"
+        return 0
+    else
+        echo "[INIT-B001-stage] ❌ v2dat_dump staging failed (geoip_cn or geosite_cn empty), keeping existing /var/mosdns files"
+        rm -rf "$stage_dir"
+        return 1
     fi
 }
 

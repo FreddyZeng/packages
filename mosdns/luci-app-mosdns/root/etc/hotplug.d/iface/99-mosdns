@@ -1,2 +1,54 @@
 #!/bin/sh
-[ "$ACTION" = ifup ] && /etc/init.d/mosdns restart
+[ "$ACTION" = "ifup" ] || exit 0
+
+BOOT_DIAG_LOG="/var/log/boot_net_diag.log"
+log_diag() {
+	local up
+	up=$(awk '{print $1}' /proc/uptime 2>/dev/null || echo "0")
+	mkdir -p /var/log 2>/dev/null
+	echo "[$(date '+%Y-%m-%d %H:%M:%S')][+${up}s][mosdns-hotplug] $*" >> "$BOOT_DIAG_LOG" 2>/dev/null
+	logger -t mosdns-hotplug "$*" 2>/dev/null || true
+}
+
+[ "$(uci -q get mosdns.config.enabled)" = "1" ] || {
+	log_diag "skip ifup iface=$INTERFACE dev=$DEVICE: mosdns disabled"
+	exit 0
+}
+
+# Only react to WAN interfaces; ignore loopback/lan/vpn/docker/wan6 jitter
+case "$INTERFACE" in
+	wan|wan[0-9]|wan_[0-9]|wwan*)
+		;;
+	*)
+		log_diag "skip non-wan ifup iface=$INTERFACE dev=$DEVICE"
+		exit 0
+		;;
+esac
+
+listen_port="$(uci -q get mosdns.config.listen_port)"
+[ -n "$listen_port" ] || listen_port="5335"
+custom_local_dns="$(uci -q get mosdns.config.custom_local_dns)"
+
+mosdns_running=0
+if pgrep -x "mosdns" >/dev/null 2>&1; then
+	if netstat -unlp 2>/dev/null | grep -q ":${listen_port} .*mosdns" || \
+	   netstat -tlnp 2>/dev/null | grep -q ":${listen_port} .*mosdns" || \
+	   netstat -unlp 2>/dev/null | grep -q "/mosdns"; then
+		mosdns_running=1
+	fi
+fi
+
+# If MosDNS is already healthy and using custom static local DNS, do NOT interrupt it
+# during boot/PPPoE reconnect (prevents DNS blackout while SSR+ is resolving nodes).
+if [ "$mosdns_running" -eq 1 ] && [ "$custom_local_dns" = "1" ]; then
+	log_diag "skip restart on ifup iface=$INTERFACE: mosdns healthy on :$listen_port and custom_local_dns=1"
+	exit 0
+fi
+
+log_diag "trigger async restart on ifup iface=$INTERFACE dev=$DEVICE (running=$mosdns_running custom_local_dns=${custom_local_dns:-0})"
+(
+	# Debounce rapid multi-interface up bursts; init.d/mosdns flock serializes execution
+	sleep 2
+	/etc/init.d/mosdns restart
+) >/dev/null 2>&1 &
+exit 0
