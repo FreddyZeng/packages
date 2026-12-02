@@ -6,12 +6,12 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=socat
-PKG_VERSION:=1.8.0.0
-PKG_RELEASE:=2
+PKG_VERSION:=1.8.1.3
+PKG_RELEASE:=1
 
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.bz2
 PKG_SOURCE_URL:=http://www.dest-unreach.org/socat/download
-PKG_HASH:=e1de683dd22ee0e3a6c6bbff269abe18ab0c9d7eb650204f125155b9005faca7
+PKG_HASH:=25bc6476292b2e614220989c77b0b6fca87bb2525d9747b31a6639b1fb602418
 
 PKG_MAINTAINER:=Ted Hess <thess@kitschensync.net>
 PKG_LICENSE:=GPL-2.0-or-later OpenSSL
@@ -44,6 +44,7 @@ define Package/socat/config
 config SOCAT_SSL
         bool "SSL support"
         depends on PACKAGE_socat
+        select OPENSSL_WITH_DEPRECATED
         default n
         help
           Implements SSL support in socat (using libopenssl).
@@ -57,9 +58,6 @@ CONFIGURE_ARGS += \
 	--disable-libwrap \
 	--disable-readline \
 	--enable-termios
-
-## procan.c fails to compile when ccache is enabled
-MAKE_FLAGS += CC="$(TARGET_CC_NOCACHE)"
 
 ifneq ($(CONFIG_SOCAT_SSL),y)
   CONFIGURE_ARGS+= --disable-openssl

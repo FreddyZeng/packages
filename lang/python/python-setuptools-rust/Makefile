@@ -8,31 +8,35 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=python-setuptools-rust
-PKG_VERSION:=1.8.1
-PKG_RELEASE:=1
+PKG_VERSION:=1.13.0
+PKG_RELEASE:=2
 
 PYPI_NAME:=setuptools-rust
-PKG_HASH:=94b1dd5d5308b3138d5b933c3a2b55e6d6927d1a22632e509fcea9ddd0f7e486
+PYPI_SOURCE_NAME:=setuptools_rust
+PKG_HASH:=f2afcf4baeee689910ce49cfa8aad4e08cce72f417449bcc32891b8664fdc726
 
 PKG_LICENSE:=MIT
 PKG_LICENSE_FILES:=LICENSE
-PKG_MAINTAINER:=Jeffery To <jeffery.to@gmail.com>
+PKG_MAINTAINER:=Alexandru Ardelean <ardeleanalex@gmail.com>
 
 PKG_HOST_ONLY:=1
 HOST_BUILD_DEPENDS:= \
 	python3/host \
+	python-setuptools/host \
 	python-build/host \
 	python-installer/host \
 	python-wheel/host \
 	python-setuptools-scm/host \
-	python-semantic-version/host \
-	rust/host
+	python-semantic-version/host
 
 include ../pypi.mk
 include $(INCLUDE_DIR)/package.mk
 include $(INCLUDE_DIR)/host-build.mk
 include ../python3-package.mk
 include ../python3-host-build.mk
+include $(INCLUDE_DIR)/rust-values.mk
+
+HOST_BUILD_DEPENDS+=$(RUST_HOST_BUILD_DEPENDS)
 
 define Package/python3-setuptools-rust
   SUBMENU:=Python
@@ -45,7 +49,8 @@ define Package/python3-setuptools-rust
     +python3-logging \
     +python3-semantic-version \
     +python3-setuptools \
-    +rust
+    +!USE_RUST_TOOLCHAIN:rust \
+    $(RUST_ARCH_DEPENDS)
   BUILDONLY:=1
 endef
 

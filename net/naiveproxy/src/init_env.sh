@@ -41,8 +41,10 @@ export TMPDIR="$PWD/tmp"
 export DEPOT_TOOLS_WIN_TOOLCHAIN=0
 export naive_flags="
 is_official_build=true
+is_chrome_branded=true
 exclude_unwind_tables=true
 enable_resource_allowlist_generation=false
+chrome_pgo_phase=2
 symbol_level=0
 
 is_clang=true
@@ -52,15 +54,14 @@ fatal_linker_warnings=false
 treat_warnings_as_errors=false
 
 is_cronet_build=true
-chrome_pgo_phase=2
 
-enable_base_tracing=false
 use_udev=false
 use_aura=false
 use_ozone=false
 use_gio=false
 use_platform_icu_alternatives=true
 use_glib=false
+is_perfetto_embedder=true
 
 disable_file_support=true
 enable_websockets=false
@@ -73,18 +74,23 @@ include_transport_security_state_preload_list=false
 enable_device_bound_sessions=false
 enable_bracketed_proxy_uris=true
 enable_quic_proxy_support=true
+enable_disk_cache_sql_backend=false
 
 use_nss_certs=false
 
 enable_backup_ref_ptr_support=false
 enable_dangling_raw_ptr_checks=false
-enable_shadow_metadata=false
+
+use_clang_modules=false
 
 target_os=\"openwrt\"
 target_cpu=\"${naive_arch}\"
 target_sysroot=\"${toolchain_dir}\""
 
 case "${target_arch}" in
+"aarch64")
+	[ -n "${cpu_type}" ] && naive_flags+=" arm_cpu=\"${cpu_type}\""
+	;;
 "arm")
 	naive_flags+=" arm_version=0 arm_cpu=\"${cpu_type}\""
 	case "${cpu_type}" in "arm1176jzf-s"|"arm926ej-s"|"mpcore"|"xscale") naive_flags+=" arm_use_thumb=false" ;; esac
@@ -104,11 +110,7 @@ case "${target_arch}" in
 		ln -sf "$toolchain_dir/lib/gcc/arm-openwrt-linux-muslgnueabi" "$toolchain_dir/lib/gcc/arm-openwrt-linux-musleabi"
 	fi
 	;;
-"arm64")
-	[ -n "${cpu_type}" ] && naive_flags+=" arm_cpu=\"${cpu_type}\""
-	;;
 "mipsel"|"mips64el")
-	naive_flags+=" use_thin_lto=false chrome_pgo_phase=0"
 	if [ -z "${cpu_type}" ] || [ "${cpu_type}" == "mips32" ]; then
 		naive_flags+=" mips_arch_variant=\"r1\""
 	else

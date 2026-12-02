@@ -9,13 +9,13 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=rp-pppoe
 PKG_VERSION:=4.0
-PKG_RELEASE:=1
+PKG_RELEASE:=3
 
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
 PKG_SOURCE_URL:=https://downloads.uls.co.za/rp-pppoe/
 PKG_HASH:=41ac34e5db4482f7a558780d3b897bdbb21fae3fef4645d2852c3c0c19d81cea
 
-PKG_MAINTAINER:=
+PKG_MAINTAINER:=Alexandru Ardelean <ardeleanalex@gmail.com>
 PKG_LICENSE:=LGPL-2.0-or-later
 PKG_LICENSE_FILES:=doc/LICENSE
 PKG_CPE_ID:=cpe:/a:roaring_penguin:pppoe
@@ -79,7 +79,6 @@ endef
 
 define Package/rp-pppoe-server/conffiles
 /etc/ppp/pppoe-server-options
-/etc/ppp/options
 /etc/ppp/pap-secrets
 /etc/ppp/chap-secrets
 /etc/default/pppoe-server
@@ -89,18 +88,6 @@ define Package/rp-pppoe-server/description
 $(call Package/rp-pppoe/Default/description)
 
  This package contains pppoe-server.
-endef
-
-define Package/rp-pppoe-sniff
-  $(call Package/rp-pppoe/Default)
-  DEPENDS:=+ppp @BROKEN
-  TITLE+= sniffer
-endef
-
-define Package/rp-pppoe-sniff/description
-$(call Package/rp-pppoe/Default/description)
-
- This package contains pppoe-sniff.
 endef
 
 TARGET_CFLAGS += -I$(PKG_BUILD_DIR)/src/libevent -isystem $(PKG_BUILD_DIR)/missing-headers -D_BSD_SOURCE
@@ -132,19 +119,13 @@ define Package/rp-pppoe-server/install
 	$(INSTALL_DIR) $(1)/etc/init.d $(1)/etc/uci-defaults
 	$(INSTALL_BIN) ./files/pppoe-server.init $(1)/etc/init.d/pppoe-server
 	$(INSTALL_DIR) $(1)/etc/ppp
-	$(INSTALL_CONF) ./files/ppp/{options,pap-secrets,pppoe-server-options} $(1)/etc/ppp/
+	$(INSTALL_CONF) ./files/ppp/{pap-secrets,pppoe-server-options} $(1)/etc/ppp/
 	$(INSTALL_DIR) $(1)/etc/ppp/plugins
 	$(INSTALL_DIR) $(1)/usr/sbin
 	$(CP) $(PKG_INSTALL_DIR)/usr/sbin/pppoe-server $(1)/usr/sbin/
 	$(INSTALL_DATA) ./files/pppoe-server.default $(1)/etc/uci-defaults/
 endef
 
-define Package/rp-pppoe-sniff/install
-	$(INSTALL_DIR) $(1)/usr/sbin
-	$(CP) $(PKG_INSTALL_DIR)/usr/sbin/pppoe-sniff $(1)/usr/sbin/
-endef
-
 $(eval $(call BuildPackage,rp-pppoe-common))
 $(eval $(call BuildPackage,rp-pppoe-relay))
 $(eval $(call BuildPackage,rp-pppoe-server))
-$(eval $(call BuildPackage,rp-pppoe-sniff))
