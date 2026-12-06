@@ -828,10 +828,10 @@ mwan3_set_user_iptables_rule()
 				  -m mark --mark 0/$MMX_MASK \
 				  -j "$policy"
 		mwan3_push_update -A "mwan3_rule_$1" \
-				  -m mark ! --mark 0xfc00/0xfc00 \
+				  -m mark ! --mark "$MMX_DEFAULT/$MMX_MASK" \
 				  -j SET --del-set "mwan3_sticky_$rule" src,src
 		mwan3_push_update -A "mwan3_rule_$1" \
-				  -m mark ! --mark 0xfc00/0xfc00 \
+				  -m mark ! --mark "$MMX_DEFAULT/$MMX_MASK" \
 				  -j SET --add-set "mwan3_sticky_$rule" src,src
 		policy="mwan3_rule_$1"
 	fi

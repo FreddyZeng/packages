@@ -73,12 +73,19 @@ if is_mosdns_ready "$listen_port"; then
 	mosdns_running=1
 fi
 
-# Early-boot guard: skip racing with S90mosdns before initial boot start completes
-# (while still allowing recovery if mosdns already started once or uptime >= 25s).
+# Early-boot / startup-window guard: skip racing with S90mosdns before initial
+# port readiness completes (or while init.d/mosdns holds its startup lock).
 uptime_sec="$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0)"
 if [ "$mosdns_running" -eq 0 ] && [ ! -f "$BOOT_MARKER" ] && [ "${uptime_sec:-0}" -lt 25 ]; then
-	log_diag "skip early-boot ifup iface=$INTERFACE dev=$DEVICE (uptime=${uptime_sec}s, S90mosdns not completed yet)"
+	log_diag "skip early-boot ifup iface=$INTERFACE dev=$DEVICE (uptime=${uptime_sec}s, mosdns not ready on :$listen_port yet)"
 	exit 0
+fi
+
+if [ -f /var/lock/mosdns_init.lock ] && command -v flock >/dev/null 2>&1; then
+	if ! ( exec 7>/var/lock/mosdns_init.lock && flock -xn 7 ) 2>/dev/null; then
+		log_diag "skip ifup iface=$INTERFACE dev=$DEVICE: mosdns init lock busy (startup/restart in progress)"
+		exit 0
+	fi
 fi
 
 # If MosDNS is already healthy and using custom static local DNS, do NOT interrupt it

@@ -1,6 +1,6 @@
 menu "Configuration"
 
-config GOLANG_EXTERNAL_BOOTSTRAP_ROOT
+config GOLANG_1_19_EXTERNAL_BOOTSTRAP_ROOT
 	string "External bootstrap Go root directory"
 	default ""
 	help
@@ -12,18 +12,18 @@ config GOLANG_EXTERNAL_BOOTSTRAP_ROOT
 
 	  Leave blank to compile the default bootstrap Go.
 
-config GOLANG_BUILD_CACHE_DIR
+config GOLANG_1_19_BUILD_CACHE_DIR
 	string "Go build cache directory"
 	default ""
 	help
 	  Store the Go build cache in this directory.
 	  If not set, uses '$(TMP_DIR)/go-build'.
 
-config GOLANG_MOD_CACHE_WORLD_READABLE
+config GOLANG_1_19_MOD_CACHE_WORLD_READABLE
 	bool "Ensure Go module cache is world-readable"
 	default n
 
-config GOLANG_SPECTRE
+config GOLANG_1_19_SPECTRE
 	bool "Enable Spectre mitigations"
 	default n
 	depends on x86_64

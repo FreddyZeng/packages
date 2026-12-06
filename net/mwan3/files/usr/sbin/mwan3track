@@ -146,11 +146,11 @@ connecting() {
 	fi
 }
 
-#disabled() {
-#	STATUS='disabled'
-#	echo "disabled" > $MWAN3TRACK_STATUS_DIR/$INTERFACE/STATUS
-#	STARTED=1
-#}
+disabled() {
+	STATUS='disabled'
+	echo "disabled" > "$MWAN3TRACK_STATUS_DIR/$INTERFACE/STATUS"
+	STARTED=0
+}
 
 firstconnect() {
 	local true_iface
@@ -164,7 +164,7 @@ firstconnect() {
 	fi
 
 	if ! network_is_up $true_iface || [ -z "$DEVICE" ]; then
-		# disabled
+		disabled
 		return
 	fi
 
@@ -199,7 +199,7 @@ main() {
 
 	INTERFACE=$1
 	STATUS=""
-	STARTED=1
+	STARTED=0
 	TRACK_OUTPUT=$MWAN3TRACK_STATUS_DIR/$INTERFACE/TRACK_OUTPUT
 
 	mwan3_init
@@ -252,8 +252,23 @@ main() {
 
 	firstconnect
 	while true; do
-		[ $STARTED -eq 0 ] && { sleep $MAX_SLEEP & SLEEP_PID=$!; wait; }
-		unset SLEEP_PID
+		if [ "$STARTED" -eq 0 ]; then
+			sleep "${MAX_SLEEP:-604800}" &
+			SLEEP_PID=$!
+			wait
+			unset SLEEP_PID
+			if [ "${IFUP_EVENT}" -eq 1 ]; then
+				LOG debug "Register ifup event on interface ${INTERFACE} (${DEVICE})"
+				firstconnect
+				IFUP_EVENT=0
+			fi
+			if [ "${IFDOWN_EVENT}" -eq 1 ]; then
+				LOG debug "Register ifdown event on interface ${INTERFACE} (${DEVICE})"
+				disabled
+				IFDOWN_EVENT=0
+			fi
+			[ "$STARTED" -eq 0 ] && continue
+		fi
 		sleep_time=$interval
 		for track_ip in $track_ips; do
 			if [ $host_up_count -lt $reliability ]; then
@@ -270,11 +285,13 @@ main() {
 							wait $TRACK_PID
 							ping_status=$?
 							loss="$(sed $TRACK_OUTPUT -ne 's/.*\([0-9]\+\)% packet loss.*/\1/p')"
+							loss="${loss:-100}"
 							if [ "$ping_status" -ne 0 ] || [ "$loss" -eq 100 ]; then
 								latency=999999
 								loss=100
 							else
 								latency="$(sed $TRACK_OUTPUT -ne 's%\(rtt\|round-trip\).* = [^/]*/\([0-9]\+\).*%\2%p')"
+								latency="${latency:-999999}"
 							fi
 						fi
 					;;
@@ -317,6 +334,8 @@ main() {
 					[ -n "$do_log" ] && LOG info "Check ($track_method) ${do_log} for target \"$track_ip\" on interface $INTERFACE ($DEVICE). Current score: $score"
 
 				else
+					loss="${loss:-100}"
+					latency="${latency:-999999}"
 					if [ "$loss" -ge "$failure_loss" ] || [ "$latency" -ge "$failure_latency" ]; then
 						let lost++
 						update_status "$track_ip" "down" $latency $loss
@@ -391,8 +410,8 @@ main() {
 
 		if [ "${IFDOWN_EVENT}" -eq 1 ]; then
 			LOG debug "Register ifdown event on interface ${INTERFACE} (${DEVICE})"
-			# disabled
 			disconnected
+			disabled
 			IFDOWN_EVENT=0
 		fi
 		if [ "${IFUP_EVENT}" -eq 1 ]; then

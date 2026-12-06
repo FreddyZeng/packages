@@ -5,82 +5,42 @@
 # be executed with each netifd hotplug interface event
 # on interfaces for which mwan3 is enabled.
 #
-# There are three main environment variables that are passed to this script.
-#
-# $ACTION
-#      <ifup>         Is called by netifd and mwan3track.
-#      <ifdown>       Is called by netifd and mwan3track.
-#      <connected>    Is only called by mwan3track if tracking was successful.
-#      <disconnected> Is only called by mwan3track if tracking has failed.
-# $INTERFACE	Name of the interface an action relates to (e.g. "wan" or "wwan").
-# $DEVICE	Physical device name of the interface the action relates to (e.g. "eth0" or "wwan0").
-#               Note: On an ifdown event, $DEVICE is not available, use $INTERFACE instead.
-#
-# Further documentation can be found here:
-# https://openwrt.org/docs/guide-user/network/wan/multiwan/mwan3#alertsnotifications
+# $ACTION: ifup | ifdown | connected | disconnected
+# $INTERFACE: Name of the interface (e.g. "wan", "wan2", "wan3")
+# $DEVICE: Physical device name (empty on ifdown)
 
-# 你要处理的接口列表
 WATCHED_INTERFACES="wan wan2 wan3"
+LOCK_FILE="/var/lock/mwan3_user.lock"
 
-# 判断接口是否在列表中
 interface_in_list() {
-  for i in $WATCHED_INTERFACES; do
-    [ "$INTERFACE" = "$i" ] && return 0
-  done
-  return 1
+	for i in $WATCHED_INTERFACES; do
+		[ "$INTERFACE" = "$i" ] && return 0
+	done
+	return 1
 }
 
-# 核心逻辑
+# Skip initial first-connect boot storm
+[ "${FIRSTCONNECT:-0}" = "1" ] && exit 0
+
 case "$ACTION" in
-  ifup)
-    interface_in_list && {
-      logger -t mwan3 "$INTERFACE 接口 ifup，重启 myapp"
-      #/etc/init.d/turboacc restart
-      #/etc/init.d/eqos restart
-      #/etc/init.d/sqm restart
-      #/etc/init.d/mosdns restart
-      #/etc/init.d/shadowsocksr restart
-      #/etc/init.d/zerotier restart
-      #/etc/init.d/cloudflared restart
-    }
-    ;;
-  ifdown)
-    interface_in_list && {
-      logger -t mwan3 "$INTERFACE 接口 ifdown，重启 myapp"
-      #/etc/init.d/turboacc restart
-      #/etc/init.d/eqos restart
-      #/etc/init.d/sqm restart
-      #/etc/init.d/mosdns restart
-      #/etc/init.d/shadowsocksr restart
-      #/etc/init.d/zerotier restart
-      #/etc/init.d/cloudflared restart
-    }
-    ;;
-  connected)
-    interface_in_list && {
-      logger -t mwan3 "$INTERFACE 接口 connected（连通），重启 myapp"
-      /etc/init.d/turboacc restart
-      /etc/init.d/eqos restart
-      /etc/init.d/sqm restart
-      /etc/init.d/mosdns restart
-      /etc/init.d/shadowsocksr restart
-      /etc/init.d/zerotier restart
-      /etc/init.d/cloudflared restart
-    }
-    ;;
-  disconnected)
-    interface_in_list && {
-      logger -t mwan3 "$INTERFACE 接口 disconnected（失联），重启 myapp"
-      /etc/init.d/turboacc restart
-      /etc/init.d/eqos restart
-      /etc/init.d/sqm restart
-      /etc/init.d/mosdns restart
-      /etc/init.d/shadowsocksr restart
-      /etc/init.d/zerotier restart
-      /etc/init.d/cloudflared restart
-    }
-    ;;
-  *)
-    logger -t mwan3 "忽略未知 ACTION=$ACTION 的事件"
-    ;;
+	connected|disconnected)
+		interface_in_list || exit 0
+		(
+			mkdir -p /var/lock 2>/dev/null
+			exec 9>"$LOCK_FILE"
+			flock -xn 9 2>/dev/null || exit 0
+			sleep 2
+			logger -t mwan3 "$INTERFACE ($ACTION): refreshing WAN-dependent services"
+			for svc in mosdns shadowsocksr zerotier cloudflared; do
+				[ -x "/etc/init.d/$svc" ] || continue
+				/etc/init.d/"$svc" enabled 2>/dev/null || continue
+				/etc/init.d/"$svc" reload 9>&- 1000>&- >/dev/null 2>&1 || true
+			done
+		) </dev/null >/dev/null 2>&1 1000>&- &
+		;;
+	ifup|ifdown)
+		interface_in_list && logger -t mwan3 "$INTERFACE event: $ACTION"
+		;;
+	*)
+		;;
 esac

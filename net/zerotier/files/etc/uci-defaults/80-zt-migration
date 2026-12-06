@@ -30,8 +30,9 @@ if [ -n "$nets" ]; then
 	# Commit all changes
 	uci commit zerotier
 
-	# Move to new config path
+	# Move to new config path and ensure directory exists
 	[ -d "/etc/config/zero" ] && mv "/etc/config/zero" "/etc/zerotier"
+	mkdir -p "/etc/zerotier"
 fi
 
 exit 0

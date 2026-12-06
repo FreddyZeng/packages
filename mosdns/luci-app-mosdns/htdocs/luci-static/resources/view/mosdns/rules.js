@@ -220,9 +220,10 @@ return view.extend({
 	},
 
 	handleSaveApply: function (ev) {
-		var m = this.map;
-		onclick = L.bind(this.handleSave, this, m);
-		return fs.exec('/etc/init.d/mosdns', ['restart'])
+		return this.handleSave(ev)
+			.then(function () {
+				return fs.exec('/etc/init.d/mosdns', ['restart']);
+			})
 			.then(function () {
 				window.location.reload();
 			})

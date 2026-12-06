@@ -101,7 +101,7 @@ RSTRIP:=:
 STRIP:=:
 
 ifeq ($(GO_TARGET_SPECTRE_SUPPORTED),1)
-  PKG_CONFIG_DEPENDS+=CONFIG_GOLANG_SPECTRE
+  PKG_CONFIG_DEPENDS+=CONFIG_GOLANG_1_19_SPECTRE
 endif
 
 define Package/golang-1.19/Default
@@ -129,7 +129,7 @@ endef
 define Package/golang-1.19
 $(call Package/golang-1.19/Default)
   TITLE+= (compiler)
-  DEPENDS+= +golang-src
+  DEPENDS+= +golang-1.19-src
 endef
 
 define Package/golang-1.19/description
@@ -169,7 +169,7 @@ endef
 
 # Bootstrap
 
-BOOTSTRAP_ROOT_DIR:=$(call qstrip,$(CONFIG_GOLANG_EXTERNAL_BOOTSTRAP_ROOT))
+BOOTSTRAP_ROOT_DIR:=$(call qstrip,$(CONFIG_GOLANG_1_19_EXTERNAL_BOOTSTRAP_ROOT))
 
 ifeq ($(BOOTSTRAP_ROOT_DIR),)
   BOOTSTRAP_ROOT_DIR:=$(BOOTSTRAP_BUILD_DIR)
@@ -345,7 +345,6 @@ endef
 
 define Package/golang-1.19/install
 	$(call GoCompiler/Package/Install/Bin,$(1)$(PKG_GO_PREFIX))
-	$(call GoCompiler/Package/Install/BinLinks,$(1)$(PKG_GO_PREFIX))
 endef
 
 define Package/golang-1.19-doc/install

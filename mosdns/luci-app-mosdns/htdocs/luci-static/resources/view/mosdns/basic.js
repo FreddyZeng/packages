@@ -36,7 +36,12 @@ function renderStatus(isRunning) {
 	return renderHTML;
 }
 
-async function loadCodeMirrorResources() {
+var codeMirrorResourcesPromise = null;
+
+function loadCodeMirrorResources() {
+	if (codeMirrorResourcesPromise) {
+		return codeMirrorResourcesPromise;
+	}
 	const styles = [
 		'/luci-static/resources/codemirror5/theme/dracula.min.css',
 		'/luci-static/resources/codemirror5/addon/lint/lint.min.css',
@@ -60,14 +65,20 @@ async function loadCodeMirrorResources() {
 	};
 	const loadScripts = async () => {
 		for (const src of scripts) {
-			const script = document.createElement('script');
-			script.src = src;
-			document.head.appendChild(script);
-			await new Promise(resolve => script.onload = resolve);
+			await new Promise((resolve, reject) => {
+				const script = document.createElement('script');
+				script.src = src;
+				script.onload = resolve;
+				script.onerror = () => reject(new Error('Failed to load ' + src));
+				document.head.appendChild(script);
+			});
 		}
 	};
-	await loadStyles();
-	await loadScripts();
+	codeMirrorResourcesPromise = (async () => {
+		await loadStyles();
+		await loadScripts();
+	})();
+	return codeMirrorResourcesPromise;
 }
 
 return view.extend({
@@ -114,9 +125,6 @@ return view.extend({
 					});
 				});
 			}, 100);
-
-			/* dynamically loading Codemirror resources */
-			loadCodeMirrorResources();
 
 			return E('div', { class: 'cbi-section', id: 'status_bar' }, [
 				E('p', { id: 'service_status' }, _('Collecting data...'))
@@ -383,22 +391,6 @@ return view.extend({
 
 		/* configuration */
 		var configeditor = null;
-		setTimeout(function () {
-			var textarea = document.getElementById('widget.cbid.mosdns.config._custom');
-			if (textarea) {
-				configeditor = CodeMirror.fromTextArea(textarea, {
-					autoRefresh: true,
-					lineNumbers: true,
-					lineWrapping: true,
-					lint: true,
-					gutters: ['CodeMirror-lint-markers'],
-					matchBrackets: true,
-					mode: "text/yaml",
-					styleActiveLine: true,
-					theme: "dracula"
-				});
-			}
-		}, 600);
 		o = s.taboption('basic', form.TextValue, '_custom', _('Configuration Editor'),
 			_('This is the content of the file \'/etc/mosdns/config_custom.yaml\' from which your MosDNS configuration will be generated. \
 			Only accepts configuration content in yaml format.'));
@@ -408,13 +400,18 @@ return view.extend({
 			return fs.trimmed('/etc/mosdns/config_custom.yaml');
 		};
 		o.write = function (section_id, formvalue) {
-			if (configeditor) {
-				var editorContent = configeditor.getValue();
-				if (editorContent === formvalue) {
+			var editorContent = configeditor ? configeditor.getValue() : formvalue;
+			if (editorContent == null) {
+				return;
+			}
+			var normalized = editorContent.trim().replace(/\r\n/g, '\n');
+			return this.cfgvalue(section_id).then(function (value) {
+				var current = (value || '').trim().replace(/\r\n/g, '\n');
+				if (current === normalized) {
 					return;
 				}
-				return fs.write('/etc/mosdns/config_custom.yaml', editorContent.trim().replace(/\r\n/g, '\n') + '\n')
-					.then(function (i) {
+				return fs.write('/etc/mosdns/config_custom.yaml', normalized + '\n')
+					.then(function () {
 						return fs.exec('/etc/init.d/mosdns', ['restart']);
 					})
 					.then(function () {
@@ -423,7 +420,7 @@ return view.extend({
 					.catch(function (e) {
 						ui.addNotification(null, E('p', _('Unable to save contents: %s').format(e.message)));
 					});
-			}
+			});
 		};
 
 		o = s.taboption('geodata', form.DynamicList, 'geosite_tags', _('GeoSite Tags'),
@@ -436,6 +433,27 @@ return view.extend({
 			_('Export directory: /var/mosdns'));
 		o.depends('configfile', '/etc/mosdns/config_custom.yaml');
 
-		return m.render();
+		return m.render().then(function (node) {
+			loadCodeMirrorResources().then(function () {
+				var textarea = node.querySelector('#widget\\.cbid\\.mosdns\\.config\\._custom') ||
+					document.getElementById('widget.cbid.mosdns.config._custom');
+				if (textarea && typeof CodeMirror !== 'undefined') {
+					configeditor = CodeMirror.fromTextArea(textarea, {
+						autoRefresh: true,
+						lineNumbers: true,
+						lineWrapping: true,
+						lint: true,
+						gutters: ['CodeMirror-lint-markers'],
+						matchBrackets: true,
+						mode: "text/yaml",
+						styleActiveLine: true,
+						theme: "dracula"
+					});
+				}
+			}).catch(function (e) {
+				console.error('Failed to load CodeMirror resources:', e);
+			});
+			return node;
+		});
 	}
 });

@@ -23,7 +23,13 @@ mwan3_migrate_flush_conntrack() {
 config_load mwan3
 config_foreach mwan3_migrate_flush_conntrack interface
 
-/etc/init.d/mwan3 stop
-/etc/init.d/mwan3 disable
+# Guard default disable with a persistent first-boot sentinel so sysupgrade
+# does not silently disable a user-enabled mwan3 service.
+if [ "$(uci -q get mwan3.globals.firstboot_done)" != "1" ]; then
+	uci set mwan3.globals.firstboot_done='1'
+	uci commit mwan3
+	/etc/init.d/mwan3 stop
+	/etc/init.d/mwan3 disable
+fi
 
 exit 0

@@ -1,101 +1,153 @@
 #!/bin/sh
 
 FW_PATH="/var/run/zerotier-one/_fw3"
+INCLUDE_FILE="$FW_PATH/zerotier.include"
+RULES_FILE="$FW_PATH/rules.list"
+LOCK_FILE="$FW_PATH/.lock"
+
 [ -d "$FW_PATH" ] || mkdir -p "$FW_PATH"
 
+if command -v flock >/dev/null 2>&1; then
+	exec 9>"$LOCK_FILE"
+	flock -x 9
+fi
+
+HAS_IP6TABLES=0
+command -v ip6tables >/dev/null 2>&1 && HAS_IP6TABLES=1
+
+HAS_IP6_NAT=0
+if [ "$HAS_IP6TABLES" -eq 1 ] && ip6tables -t nat -L POSTROUTING >/dev/null 2>&1; then
+	HAS_IP6_NAT=1
+fi
+
+write_include() {
+	local tmp_file="$INCLUDE_FILE.tmp.$$"
+	{
+		echo "#!/bin/sh"
+		[ -f "$RULES_FILE" ] && cat "$RULES_FILE"
+	} > "$tmp_file"
+	chmod 755 "$tmp_file"
+	mv -f "$tmp_file" "$INCLUDE_FILE"
+}
+
+add_ipt_rule() {
+	local cmd="$1"
+	local table="$2"
+	local chain="$3"
+	local target="$4"
+	local comment="$5"
+	shift 5
+
+	local tbl_str=""
+	[ -n "$table" ] && tbl_str="-t $table "
+
+	local line="${cmd} ${tbl_str}-C ${chain} $* -m comment --comment \"${comment}\" -j ${target} 2>/dev/null || ${cmd} ${tbl_str}-I ${chain} $* -m comment --comment \"${comment}\" -j ${target}"
+
+	touch "$RULES_FILE"
+	if ! grep -Fqx "$line" "$RULES_FILE" 2>/dev/null; then
+		printf '%s\n' "$line" >> "$RULES_FILE"
+	fi
+
+	if [ -n "$table" ]; then
+		"$cmd" -t "$table" -C "$chain" "$@" -m comment --comment "$comment" -j "$target" 2>/dev/null || \
+			"$cmd" -t "$table" -I "$chain" "$@" -m comment --comment "$comment" -j "$target"
+	else
+		"$cmd" -C "$chain" "$@" -m comment --comment "$comment" -j "$target" 2>/dev/null || \
+			"$cmd" -I "$chain" "$@" -m comment --comment "$comment" -j "$target"
+	fi
+}
+
+[ -f "$INCLUDE_FILE" ] || write_include
+
 while getopts "i:s" arg; do
- case "$arg" in
- i)
-  iface="$OPTARG"
-  [ -n "$iface" ] || continue
+	case "$arg" in
+	i)
+		iface="$OPTARG"
+		[ -n "$iface" ] || continue
+		case "$iface" in
+			*[!A-Za-z0-9_.-]*) continue ;;
+		esac
 
-  # 获取 ZeroTier 网络 ID
-  network_id="$(zerotier-cli -j listnetworks | jsonfilter -qe "@[@.portDeviceName=\"$iface\"].nwid")"
-  [ -n "$network_id" ] || continue
+		# 获取 ZeroTier 网络 ID
+		network_id="$(zerotier-cli -j listnetworks | jsonfilter -qe "@[@.portDeviceName=\"$iface\"].nwid")"
+		[ -n "$network_id" ] || continue
 
-  # 查找 UCI 配置段名称
-  network_cfg="$(uci show zerotier | awk "/$network_id/ && NR==1 { split(\$0, c, /[.=]/); print c[2] }")"
-  [ -n "$network_cfg" ] || continue
+		# 查找 UCI 配置段名称
+		network_cfg="$(uci show zerotier | awk -v id="$network_id" '$0 ~ /\.id=/ && index($0, id) { split($0, c, /[.=]/); print c[2]; exit }')"
+		[ -n "$network_cfg" ] || continue
 
-  # 允许输入流量
-  if [ "$(uci -q get zerotier."$network_cfg".fw_allow_input)" = "1" ]; then
-   grep -q "$iface" "$FW_PATH/input.iptables" 2>/dev/null || {
-    echo "iptables -I INPUT -i $iface -m comment --comment \"!fw3: Accept ZeroTier input $iface\" -j ACCEPT" \
-     >> "$FW_PATH/input.iptables"
-    iptables -I INPUT -i "$iface" \
-     -m comment --comment "!fw3: Accept ZeroTier input $iface" -j ACCEPT
-   }
-  fi
+		# 允许输入流量
+		if [ "$(uci -q get zerotier."$network_cfg".fw_allow_input)" = "1" ]; then
+			add_ipt_rule iptables "" INPUT ACCEPT "!fw3: Accept ZeroTier input $iface" -i "$iface"
+			if [ "$HAS_IP6TABLES" -eq 1 ]; then
+				add_ipt_rule ip6tables "" INPUT ACCEPT "!fw3: Accept ZeroTier input $iface" -i "$iface"
+			fi
+		fi
 
-  # 允许转发流量
-  if [ "$(uci -q get zerotier."$network_cfg".fw_allow_forward)" = "1" ]; then
-   grep -q "$iface" "$FW_PATH/forward.iptables" 2>/dev/null || {
-    echo "iptables -I FORWARD -i $iface -m comment --comment \"!fw3: Accept ZeroTier in forw $iface\" -j ACCEPT" \
-     >> "$FW_PATH/forward.iptables"
-    echo "iptables -I FORWARD -o $iface -m comment --comment \"!fw3: Accept ZeroTier out forw $iface\" -j ACCEPT" \
-     >> "$FW_PATH/forward.iptables"
-    iptables -I FORWARD -i "$iface" \
-     -m comment --comment "!fw3: Accept ZeroTier in forw $iface" -j ACCEPT
-    iptables -I FORWARD -o "$iface" \
-     -m comment --comment "!fw3: Accept ZeroTier out forw $iface" -j ACCEPT
-   }
-  fi
+		# 允许转发流量
+		if [ "$(uci -q get zerotier."$network_cfg".fw_allow_forward)" = "1" ]; then
+			add_ipt_rule iptables "" FORWARD ACCEPT "!fw3: Accept ZeroTier in forw $iface" -i "$iface"
+			add_ipt_rule iptables "" FORWARD ACCEPT "!fw3: Accept ZeroTier out forw $iface" -o "$iface"
+			if [ "$HAS_IP6TABLES" -eq 1 ]; then
+				add_ipt_rule ip6tables "" FORWARD ACCEPT "!fw3: Accept ZeroTier in forw $iface" -i "$iface"
+				add_ipt_rule ip6tables "" FORWARD ACCEPT "!fw3: Accept ZeroTier out forw $iface" -o "$iface"
+			fi
+		fi
 
-  # 允许伪装（MASQUERADE）
-  if [ "$(uci -q get zerotier."$network_cfg".fw_allow_masq)" = "1" ]; then
-   grep -q "$iface" "$FW_PATH/srcnat.iptables" 2>/dev/null || {
-    echo "iptables -t nat -I POSTROUTING -o $iface -m comment --comment \"!fw3: Masquerade ZeroTier traffic $iface\" -j MASQUERADE" \
-     >> "$FW_PATH/srcnat.iptables"
-    iptables -t nat -I POSTROUTING -o "$iface" \
-     -m comment --comment "!fw3: Masquerade ZeroTier traffic $iface" -j MASQUERADE
-   }
-  fi
-  ;;
- s)
-  # 全局允许输入服务端口
-  [ "$(uci -q get zerotier.global.fw_allow_input)" = "1" ] || return 2
+		# 允许伪装（MASQUERADE）
+		if [ "$(uci -q get zerotier."$network_cfg".fw_allow_masq)" = "1" ]; then
+			add_ipt_rule iptables nat POSTROUTING MASQUERADE "!fw3: Masquerade ZeroTier traffic $iface" -o "$iface"
+			if [ "$HAS_IP6_NAT" -eq 1 ]; then
+				add_ipt_rule ip6tables nat POSTROUTING MASQUERADE "!fw3: Masquerade ZeroTier traffic $iface" -o "$iface"
+			fi
+		fi
 
-  # 等待 ZeroTier 服务启动并获取端口信息
-  wait=0
-  until [ "$wait" -ge 10 ]; do
-   zerotier_info="$(zerotier-cli -j info | jsonfilter -qe "@.config.settings")"
-   [ -n "$zerotier_info" ] && break
-   sleep 2
-   wait=$((wait + 2))
-  done
-  [ -n "$zerotier_info" ] || return 1
+		write_include
+		;;
+	s)
+		# 全局允许输入服务端口
+		[ "$(uci -q get zerotier.global.fw_allow_input)" = "1" ] || exit 2
 
-  # 为 primaryPort 和 secondaryPort 插入 INPUT 规则
-  for pp in primaryPort secondaryPort; do
-   pport="$(echo "$zerotier_info" | jsonfilter -qe "@.$pp")"
-   [ -z "$pport" ] && continue
-   # 检查是否已添加
-   grep -q "$pport" "$FW_PATH/input.iptables" 2>/dev/null && continue
+		# 等待 ZeroTier 服务启动并获取端口信息
+		wait=0
+		zerotier_info=""
+		until [ "$wait" -ge 10 ]; do
+			zerotier_info="$(zerotier-cli -j info | jsonfilter -qe "@.config.settings")"
+			[ -n "$zerotier_info" ] && break
+			sleep 2
+			wait=$((wait + 2))
+		done
+		[ -n "$zerotier_info" ] || exit 1
 
-   if [ "$pp" = "primaryPort" ]; then
-    # 同时允许 UDP 和 TCP
-    echo "iptables -I INPUT -p udp --dport $pport -m comment --comment \"!fw3: Accept ZT udp $pport ($pp)\" -j ACCEPT" \
-     >> "$FW_PATH/input.iptables"
-    echo "iptables -I INPUT -p tcp --dport $pport -m comment --comment \"!fw3: Accept ZT tcp $pport ($pp)\" -j ACCEPT" \
-     >> "$FW_PATH/input.iptables"
-    iptables -I INPUT -p udp --dport "$pport" \
-     -m comment --comment "!fw3: Accept ZT udp $pport ($pp)" -j ACCEPT
-    iptables -I INPUT -p tcp --dport "$pport" \
-     -m comment --comment "!fw3: Accept ZT tcp $pport ($pp)" -j ACCEPT
-   else
-    # secondaryPort 仅允许 UDP
-    echo "iptables -I INPUT -p udp --dport $pport -m comment --comment \"!fw3: Accept ZT udp $pport ($pp)\" -j ACCEPT" \
-     >> "$FW_PATH/input.iptables"
-    iptables -I INPUT -p udp --dport "$pport" \
-     -m comment --comment "!fw3: Accept ZT udp $pport ($pp)" -j ACCEPT
-   fi
-  done
-  ;;
- *)
-  echo "Usage: $0 -i <interface> | -s"
-  echo "  -i <interface> : Generate rules for the specified interface"
-  echo "  -s             : Generate rules for the zerotier service"
-  return 1
-  ;;
- esac
+		# 为 primaryPort 和 secondaryPort 插入 INPUT 规则
+		for pp in primaryPort secondaryPort; do
+			pport="$(echo "$zerotier_info" | jsonfilter -qe "@.$pp")"
+			case "$pport" in
+				''|*[!0-9]*) continue ;;
+			esac
+
+			if [ "$pp" = "primaryPort" ]; then
+				add_ipt_rule iptables "" INPUT ACCEPT "!fw3: Accept ZT udp $pport ($pp)" -p udp --dport "$pport"
+				add_ipt_rule iptables "" INPUT ACCEPT "!fw3: Accept ZT tcp $pport ($pp)" -p tcp --dport "$pport"
+				if [ "$HAS_IP6TABLES" -eq 1 ]; then
+					add_ipt_rule ip6tables "" INPUT ACCEPT "!fw3: Accept ZT udp $pport ($pp)" -p udp --dport "$pport"
+					add_ipt_rule ip6tables "" INPUT ACCEPT "!fw3: Accept ZT tcp $pport ($pp)" -p tcp --dport "$pport"
+				fi
+			else
+				add_ipt_rule iptables "" INPUT ACCEPT "!fw3: Accept ZT udp $pport ($pp)" -p udp --dport "$pport"
+				if [ "$HAS_IP6TABLES" -eq 1 ]; then
+					add_ipt_rule ip6tables "" INPUT ACCEPT "!fw3: Accept ZT udp $pport ($pp)" -p udp --dport "$pport"
+				fi
+			fi
+		done
+
+		write_include
+		;;
+	*)
+		echo "Usage: $0 -i <interface> | -s"
+		echo "  -i <interface> : Generate rules for the specified interface"
+		echo "  -s             : Generate rules for the zerotier service"
+		exit 1
+		;;
+	esac
 done

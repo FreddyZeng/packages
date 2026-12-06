@@ -48,10 +48,14 @@ endif
 MAKE_FLAGS += \
 	ZT_EMBEDDED=1 \
 	ZT_SSO_SUPPORTED=0 \
-	ZT_ARCHITECTURE=4 \
 	ZT_USE_X64_ASM_ED25519=0 \
-	DEFS="-DZT_NO_TYPE_PUNNING -DZT_ARCH_ARM_HAS_NEON -DZT_ARCH_ARM_HAS_CRYPTO -march=armv8-a+crypto -mtune=generic -mstrict-align" \
-	OSTYPE="Linux" \
+	OSTYPE="Linux"
+
+ifeq ($(ARCH),aarch64)
+MAKE_FLAGS += \
+	ZT_ARCHITECTURE=4 \
+	DEFS="-DZT_NO_TYPE_PUNNING -DZT_ARCH_ARM_HAS_NEON -DZT_ARCH_ARM_HAS_CRYPTO -march=armv8-a+crypto -mtune=generic -mstrict-align"
+endif
 
 define Build/Compile
 	$(call Build/Compile/Default,one)
@@ -61,7 +65,6 @@ endif
 endef
 
 # Make binary smaller
-TARGET_CFLAGS += -Wl,-z,noexecstack
 TARGET_LDFLAGS += -Wl,--as-needed -Wl,-z,noexecstack
 
 define Package/zerotier/conffiles

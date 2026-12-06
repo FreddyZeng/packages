@@ -2,6 +2,7 @@
 'require dom';
 'require fs';
 'require poll';
+'require ui';
 'require view';
 
 var scrollPosition = 0;

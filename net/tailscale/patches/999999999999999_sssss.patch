@@ -124,7 +124,7 @@ index 3c6fda6..acf8da0 100644
  				AllowDebug:    tsweb.AllowDebugAccess(r),
  			})
 diff --git a/cmd/tailscaled/tailscaled.go b/cmd/tailscaled/tailscaled.go
-index 237cdfb..e62aa8e 100644
+index 237cdfb..2c8fa4c 100644
 --- a/cmd/tailscaled/tailscaled.go
 +++ b/cmd/tailscaled/tailscaled.go
 @@ -29,6 +29,7 @@ import (
@@ -160,49 +160,79 @@ index 237cdfb..e62aa8e 100644
  
  	if len(os.Args) > 0 && filepath.Base(os.Args[0]) == "tailscale" && beCLI != nil {
  		beCLI()
-@@ -335,6 +340,12 @@ func ipnServerOpts() (o serverOptions) {
+@@ -335,6 +340,43 @@ func ipnServerOpts() (o serverOptions) {
  
  var logPol *logpolicy.Policy
  var debugMux *http.ServeMux
++var whiteListEnabled bool
 +var whitePublicKeyNodes = set.Set[key.NodePublic]{}
 +
 +type WhiteListConfig struct {
-+    PublicKey              set.Set[key.NodePublic] `json:"PublicKey"`
-+    IsEnableWhiteListClient bool     `json:"IsEnableWhiteListClient"`
++	PublicKey               set.Set[key.NodePublic] `json:"PublicKey"`
++	IsEnableWhiteListClient bool                    `json:"IsEnableWhiteListClient"`
++}
++
++func (c *WhiteListConfig) UnmarshalJSON(data []byte) error {
++	var raw struct {
++		PublicKey               json.RawMessage `json:"PublicKey"`
++		IsEnableWhiteListClient bool            `json:"IsEnableWhiteListClient"`
++	}
++	if err := json.Unmarshal(data, &raw); err != nil {
++		return err
++	}
++	c.IsEnableWhiteListClient = raw.IsEnableWhiteListClient
++	c.PublicKey = set.Set[key.NodePublic]{}
++	if len(raw.PublicKey) == 0 || string(raw.PublicKey) == "null" {
++		return nil
++	}
++	var list []key.NodePublic
++	if err := json.Unmarshal(raw.PublicKey, &list); err == nil {
++		for _, k := range list {
++			c.PublicKey.Add(k)
++		}
++		return nil
++	}
++	var obj map[key.NodePublic]json.RawMessage
++	if err := json.Unmarshal(raw.PublicKey, &obj); err == nil {
++		for k := range obj {
++			c.PublicKey.Add(k)
++		}
++		return nil
++	}
++	return fmt.Errorf("invalid PublicKey field in custom config: expected JSON array or object")
 +}
  
  func run() (err error) {
  	var logf logger.Logf = log.Printf
-@@ -350,6 +361,28 @@ func run() (err error) {
+@@ -350,6 +392,27 @@ func run() (err error) {
  		}
  		sys.InitialConfig = conf
  	}
 +	
-+    log.Printf("白名单路径: %s", args.customConfFile)
 +	if args.customConfFile != "" {
-+        data, err := os.ReadFile(args.customConfFile)
-+        
-+        if err != nil {
-+            log.Printf("白名单路径: 错误 %s", args.customConfFile)
-+        }
++		data, err := os.ReadFile(args.customConfFile)
++		if err != nil {
++			return fmt.Errorf("reading --custom-config %q: %w", args.customConfFile, err)
++		}
 +
-+        var cfg WhiteListConfig
-+        if err := json.Unmarshal(data, &cfg); err != nil {
-+            log.Printf("白名单json 解释错误: %s", err)
-+        }
-+        
-+        if cfg.IsEnableWhiteListClient {
-+            whitePublicKeyNodes = cfg.PublicKey
-+            
-+            log.Printf("白名单开启: %s", whitePublicKeyNodes)
-+        } else {
-+            log.Printf("白名单关闭，关闭不能使用: %s", whitePublicKeyNodes)
-+        }
++		var cfg WhiteListConfig
++		if err := json.Unmarshal(data, &cfg); err != nil {
++			return fmt.Errorf("parsing --custom-config %q: %w", args.customConfFile, err)
++		}
++
++		whiteListEnabled = cfg.IsEnableWhiteListClient
++		if cfg.IsEnableWhiteListClient {
++			whitePublicKeyNodes = cfg.PublicKey
++			log.Printf("whitelist enabled: %d peer key(s) configured", len(whitePublicKeyNodes))
++		} else {
++			whitePublicKeyNodes = set.Set[key.NodePublic]{}
++			log.Printf("whitelist disabled by custom config")
++		}
 +	}
  
  	var netMon *netmon.Monitor
  	isWinSvc := isWindowsService()
-@@ -490,7 +523,12 @@ func startIPNServer(ctx context.Context, logf logger.Logf, logID logid.PublicID,
+@@ -490,7 +553,13 @@ func startIPNServer(ctx context.Context, logf logger.Logf, logID logid.PublicID,
  		if err == nil {
  			logf("got LocalBackend in %v", time.Since(t0).Round(time.Millisecond))
  			if lb.Prefs().Valid() {
@@ -211,18 +241,18 @@ index 237cdfb..e62aa8e 100644
 +                logf("白名单  LocalBackend.Start: %s", whitePublicKeyNodes)
 +                
 +				if err := lb.Start(ipn.Options{
-+                    WhitePublicKeyNodes: whitePublicKeyNodes,
-+                }); err != nil {
++					WhiteListEnabled:    whiteListEnabled,
++					WhitePublicKeyNodes: whitePublicKeyNodes,
++				}); err != nil {
  					logf("LocalBackend.Start: %v", err)
  					lb.Shutdown()
  					lbErr.Store(err)
-@@ -610,7 +648,8 @@ func getLocalBackend(ctx context.Context, logf logger.Logf, logID logid.PublicID
+@@ -610,7 +679,7 @@ func getLocalBackend(ctx context.Context, logf logger.Logf, logID logid.PublicID
  		w.Start()
  	}
  
 -	lb, err := ipnlocal.NewLocalBackend(logf, logID, sys, opts.LoginFlags)
-+    log.Printf("白名单传值: %s", whitePublicKeyNodes)
-+	lb, err := ipnlocal.NewLocalBackend(logf, logID, sys, opts.LoginFlags, whitePublicKeyNodes)
++	lb, err := ipnlocal.NewLocalBackend(logf, logID, sys, opts.LoginFlags, whiteListEnabled, whitePublicKeyNodes)
  	if err != nil {
  		return nil, fmt.Errorf("ipnlocal.NewLocalBackend: %w", err)
  	}
@@ -251,7 +281,7 @@ index e0168c1..1711111 100644
  	if err != nil {
  		return nil, err
 diff --git a/control/controlclient/direct.go b/control/controlclient/direct.go
-index 68ab9ca..613976a 100644
+index 68ab9ca..e75afc3 100644
 --- a/control/controlclient/direct.go
 +++ b/control/controlclient/direct.go
 @@ -57,6 +57,7 @@ import (
@@ -262,24 +292,26 @@ index 68ab9ca..613976a 100644
  )
  
  // Direct is the client that connects to a tailcontrol server for a node.
-@@ -103,6 +104,7 @@ type Direct struct {
+@@ -103,6 +104,8 @@ type Direct struct {
  	endpoints    []tailcfg.Endpoint
  	tkaHead      string
  	lastPingURL  string // last PingRequest.URL received, for dup suppression
-+    whitePublicKeyNodes  set.Set[key.NodePublic]
++	whiteListEnabled    bool
++	whitePublicKeyNodes set.Set[key.NodePublic]
  }
  
  // Observer is implemented by users of the control client (such as LocalBackend)
-@@ -156,6 +158,8 @@ type Options struct {
+@@ -156,6 +159,9 @@ type Options struct {
  	// If we receive a new DialPlan from the server, this value will be
  	// updated.
  	DialPlan ControlDialPlanner
 +    
-+    WhitePublicKeyNodes set.Set[key.NodePublic]
++	WhiteListEnabled    bool
++	WhitePublicKeyNodes set.Set[key.NodePublic]
  
  	// Shutdown is an optional function that will be called before client shutdown is
  	// attempted. It is used to allow the client to clean up any resources or complete any
-@@ -215,6 +219,7 @@ type NetmapDeltaUpdater interface {
+@@ -215,6 +221,7 @@ type NetmapDeltaUpdater interface {
  
  // NewDirect returns a new Direct client.
  func NewDirect(opts Options) (*Direct, error) {
@@ -287,7 +319,7 @@ index 68ab9ca..613976a 100644
  	if opts.ServerURL == "" {
  		return nil, errors.New("controlclient.New: no server URL specified")
  	}
-@@ -284,6 +289,8 @@ func NewDirect(opts Options) (*Direct, error) {
+@@ -284,6 +291,8 @@ func NewDirect(opts Options) (*Direct, error) {
  
  		httpc = &http.Client{Transport: tr}
  	}
@@ -296,26 +328,27 @@ index 68ab9ca..613976a 100644
  
  	c := &Direct{
  		httpc:                      httpc,
-@@ -309,6 +316,7 @@ func NewDirect(opts Options) (*Direct, error) {
+@@ -309,6 +318,8 @@ func NewDirect(opts Options) (*Direct, error) {
  		dialer:                     opts.Dialer,
  		dnsCache:                   dnsCache,
  		dialPlan:                   opts.DialPlan,
-+        whitePublicKeyNodes:        opts.WhitePublicKeyNodes,
++		whiteListEnabled:           opts.WhiteListEnabled,
++		whitePublicKeyNodes:        opts.WhitePublicKeyNodes,
  	}
  	c.closedCtx, c.closeCtx = context.WithCancel(context.Background())
  
-@@ -1115,7 +1123,8 @@ func (c *Direct) sendMapRequest(ctx context.Context, isStreaming bool, nu Netmap
+@@ -1115,7 +1126,8 @@ func (c *Direct) sendMapRequest(ctx context.Context, isStreaming bool, nu Netmap
  		}
  		gotNonKeepAliveMessage = true
  
 -		if err := sess.HandleNonKeepAliveMapResponse(ctx, &resp); err != nil {
 +
-+		if err := sess.HandleNonKeepAliveMapResponse(ctx, &resp, c.whitePublicKeyNodes); err != nil {
++		if err := sess.HandleNonKeepAliveMapResponse(ctx, &resp, c.whiteListEnabled, c.whitePublicKeyNodes); err != nil {
  			return err
  		}
  	}
 diff --git a/control/controlclient/map.go b/control/controlclient/map.go
-index 769c8f1..14add36 100644
+index 769c8f1..b6ecdc6 100644
 --- a/control/controlclient/map.go
 +++ b/control/controlclient/map.go
 @@ -138,6 +138,7 @@ func (ms *mapSession) Close() {
@@ -331,11 +364,39 @@ index 769c8f1..14add36 100644
  // TODO(bradfitz): make this handle all fields later. For now (2023-08-20) this
  // is [re]factoring progress enough.
 -func (ms *mapSession) HandleNonKeepAliveMapResponse(ctx context.Context, resp *tailcfg.MapResponse) error {
-+func (ms *mapSession) HandleNonKeepAliveMapResponse(ctx context.Context, resp *tailcfg.MapResponse,     whitePublicKeyNodes set.Set[key.NodePublic]) error {
++func (ms *mapSession) HandleNonKeepAliveMapResponse(ctx context.Context, resp *tailcfg.MapResponse, whiteListEnabled bool, whitePublicKeyNodes set.Set[key.NodePublic]) error {
  	if debug := resp.Debug; debug != nil {
  		if err := ms.onDebug(ctx, debug); err != nil {
  			return err
-@@ -210,6 +211,31 @@ func (ms *mapSession) HandleNonKeepAliveMapResponse(ctx context.Context, resp *t
+@@ -190,6 +191,27 @@ func (ms *mapSession) HandleNonKeepAliveMapResponse(ctx context.Context, resp *t
+ 	// Call Node.InitDisplayNames on any changed nodes.
+ 	initDisplayNames(cmp.Or(resp.Node.View(), ms.lastNode), resp)
+ 
++	if whiteListEnabled {
++		if resp.Peers != nil {
++			filtered := make([]*tailcfg.Node, 0, len(resp.Peers))
++			for _, p := range resp.Peers {
++				if p != nil && whitePublicKeyNodes.Contains(p.Key) {
++					filtered = append(filtered, p)
++				}
++			}
++			resp.Peers = filtered
++		}
++		if resp.PeersChanged != nil {
++			filtered := make([]*tailcfg.Node, 0, len(resp.PeersChanged))
++			for _, p := range resp.PeersChanged {
++				if p != nil && whitePublicKeyNodes.Contains(p.Key) {
++					filtered = append(filtered, p)
++				}
++			}
++			resp.PeersChanged = filtered
++		}
++	}
++
+ 	ms.patchifyPeersChanged(resp)
+ 
+ 	ms.updateStateFromResponse(resp)
+@@ -210,6 +232,22 @@ func (ms *mapSession) HandleNonKeepAliveMapResponse(ctx context.Context, resp *t
  	}
  
  	nm := ms.netmap()
@@ -343,32 +404,23 @@ index 769c8f1..14add36 100644
 +
 +    
 +    
-+    if len(whitePublicKeyNodes) > 0 {
-+        ms.logf("已经开启白名单\n")
-+        
-+        var filteredPeers []tailcfg.NodeView
-+        
-+        ms.logf("白名单之前前的值: %s\n", whitePublicKeyNodes)
-+        
-+        for _, peer := range nm.Peers {
-+            if !whitePublicKeyNodes.Contains(peer.Key()) {
-+                ms.logf("跳过这个key: %s\n", peer.Key())
-+                continue
-+            }
-+            filteredPeers = append(filteredPeers, peer)
-+        }
-+
-+        nm.Peers = filteredPeers
-+    } else {
-+        ms.logf("没有开启白名单\n")
-+    }
++	if whiteListEnabled {
++		var filteredPeers []tailcfg.NodeView
++		for _, peer := range nm.Peers {
++			if !whitePublicKeyNodes.Contains(peer.Key()) {
++				continue
++			}
++			filteredPeers = append(filteredPeers, peer)
++		}
++		nm.Peers = filteredPeers
++	}
 +
 +
  	ms.lastNetmapSummary = nm.VeryConcise()
  	ms.occasionallyPrintSummary(ms.lastNetmapSummary)
  
 diff --git a/derp/derp_server.go b/derp/derp_server.go
-index c330572..fd165c3 100644
+index c330572..5da0dce 100644
 --- a/derp/derp_server.go
 +++ b/derp/derp_server.go
 @@ -179,6 +179,9 @@ type Server struct {
@@ -404,29 +456,28 @@ index c330572..fd165c3 100644
  	remoteIPPort, _ := netip.ParseAddrPort(remoteAddr)
  	if err := s.verifyClient(ctx, clientKey, clientInfo, remoteIPPort.Addr()); err != nil {
  		return fmt.Errorf("client %v rejected: %v", clientKey, err)
-@@ -1340,6 +1350,20 @@ func (s *Server) isMeshPeer(info *clientInfo) bool {
- // verifyClient checks whether the client is allowed to connect to the derper,
- // depending on how & whether the server's been configured to verify.
- func (s *Server) verifyClient(ctx context.Context, clientKey key.NodePublic, info *clientInfo, clientIP netip.Addr) error {
-+    
-+    if s.isEnableWhiteListClient {
-+        allowed := false
-+        for _, item := range s.whiteListClients {
-+            if item == clientKey {
-+                allowed = true
-+                break
-+            }
-+        }
-+        if !allowed {
-+            return fmt.Errorf("admission controller: %v/%v not allowed", clientKey, clientIP)
-+        }
-+    }
-+    
- 	if s.isMeshPeer(info) {
- 		// Trusted mesh peer. No need to verify further. In fact, verifying
- 		// further wouldn't work: it's not part of the tailnet so tailscaled and
+@@ -1347,6 +1357,19 @@ func (s *Server) verifyClient(ctx context.Context, clientKey key.NodePublic, inf
+ 		return nil
+ 	}
+ 
++	if s.isEnableWhiteListClient {
++		allowed := false
++		for _, item := range s.whiteListClients {
++			if item == clientKey {
++				allowed = true
++				break
++			}
++		}
++		if !allowed {
++			return fmt.Errorf("admission controller: %v/%v not allowed", clientKey, clientIP)
++		}
++	}
++
+ 	// tailscaled-based verification:
+ 	if s.verifyClientsLocalTailscaled {
+ 		_, err := s.localClient.WhoIsNodeKey(ctx, clientKey)
 diff --git a/ipn/backend.go b/ipn/backend.go
-index 3e956f4..f4aae02 100644
+index 3e956f4..15c7816 100644
 --- a/ipn/backend.go
 +++ b/ipn/backend.go
 @@ -17,6 +17,7 @@ import (
@@ -437,27 +488,48 @@ index 3e956f4..f4aae02 100644
  )
  
  type State int
-@@ -257,4 +258,6 @@ type Options struct {
+@@ -257,4 +258,7 @@ type Options struct {
  	// AuthKey is an optional node auth key used to authorize a
  	// new node key without user interaction.
  	AuthKey string
 +    
-+    WhitePublicKeyNodes set.Set[key.NodePublic]
++	WhiteListEnabled    bool
++	WhitePublicKeyNodes set.Set[key.NodePublic]
  }
 diff --git a/ipn/ipnlocal/local.go b/ipn/ipnlocal/local.go
-index 11da8c7..6e049b9 100644
+index 11da8c7..43ad1db 100644
 --- a/ipn/ipnlocal/local.go
 +++ b/ipn/ipnlocal/local.go
-@@ -497,7 +497,7 @@ type clientGen func(controlclient.Options) (controlclient.Client, error)
+@@ -328,7 +328,9 @@ type LocalBackend struct {
+ 	prevIfState      *netmon.State
+ 	peerAPIServer    *peerAPIServer // or nil
+ 	peerAPIListeners []*peerAPIListener
+-	loginFlags       controlclient.LoginFlags
++	loginFlags          controlclient.LoginFlags
++	whiteListEnabled    bool
++	whitePublicKeyNodes set.Set[key.NodePublic]
+ 	fileWaiters      set.HandleSet[context.CancelFunc] // of wake-up funcs
+ 	notifyWatchers   map[string]*watchSession          // by session ID
+ 	lastStatusTime   time.Time                         // status.AsOf value of the last processed status update
+@@ -497,7 +499,7 @@ type clientGen func(controlclient.Options) (controlclient.Client, error)
  // but is not actually running.
  //
  // If dialer is nil, a new one is made.
 -func NewLocalBackend(logf logger.Logf, logID logid.PublicID, sys *tsd.System, loginFlags controlclient.LoginFlags) (_ *LocalBackend, err error) {
-+func NewLocalBackend(logf logger.Logf, logID logid.PublicID, sys *tsd.System, loginFlags controlclient.LoginFlags, whitePublicKeyNodes set.Set[key.NodePublic]) (_ *LocalBackend, err error) {
++func NewLocalBackend(logf logger.Logf, logID logid.PublicID, sys *tsd.System, loginFlags controlclient.LoginFlags, whiteListEnabled bool, whitePublicKeyNodes set.Set[key.NodePublic]) (_ *LocalBackend, err error) {
  	e := sys.Engine.Get()
  	store := sys.StateStore.Get()
  	dialer := sys.Dialer.Get()
-@@ -1590,6 +1590,7 @@ func (b *LocalBackend) SetControlClientStatus(c controlclient.Client, st control
+@@ -557,6 +559,8 @@ func NewLocalBackend(logf logger.Logf, logID logid.PublicID, sys *tsd.System, lo
+ 		portpoll:              new(portlist.Poller),
+ 		em:                    newExpiryManager(logf),
+ 		loginFlags:            loginFlags,
++		whiteListEnabled:      whiteListEnabled,
++		whitePublicKeyNodes:   whitePublicKeyNodes,
+ 		clock:                 clock,
+ 		selfUpdateProgress:    make([]ipnstate.UpdateProgress, 0),
+ 		lastSelfUpdateState:   ipnstate.UpdateFinished,
+@@ -1590,6 +1594,7 @@ func (b *LocalBackend) SetControlClientStatus(c controlclient.Client, st control
  
  	wasBlocked := b.blocked
  	keyExpiryExtended := false
@@ -465,7 +537,7 @@ index 11da8c7..6e049b9 100644
  	if st.NetMap != nil {
  		wasExpired := b.keyExpired
  		isExpired := !st.NetMap.Expiry.IsZero() && st.NetMap.Expiry.Before(b.clock.Now())
-@@ -2264,6 +2265,8 @@ func (b *LocalBackend) getNewControlClientFuncLocked() clientGen {
+@@ -2264,6 +2269,8 @@ func (b *LocalBackend) getNewControlClientFuncLocked() clientGen {
  		// default to make any future call to
  		// SetControlClientGetterForTesting panic.
  		b.ccGen = func(opts controlclient.Options) (controlclient.Client, error) {
@@ -474,7 +546,7 @@ index 11da8c7..6e049b9 100644
  			return controlclient.New(opts)
  		}
  	}
-@@ -2426,11 +2429,12 @@ func (b *LocalBackend) Start(opts ipn.Options) error {
+@@ -2426,11 +2433,12 @@ func (b *LocalBackend) Start(opts ipn.Options) error {
  	// re-run b.Start, because this is the only place we create a
  	// new controlclient. EditPrefs allows you to overwrite ServerURL,
  	// but it won't take effect until the next Start.
@@ -488,15 +560,21 @@ index 11da8c7..6e049b9 100644
  		AuthKey:                    opts.AuthKey,
  		Hostinfo:                   hostinfo,
  		HTTPTestClient:             httpTestClient,
-@@ -2452,6 +2456,7 @@ func (b *LocalBackend) Start(opts ipn.Options) error {
+@@ -2452,6 +2460,13 @@ func (b *LocalBackend) Start(opts ipn.Options) error {
  		// Don't warn about broken Linux IP forwarding when
  		// netstack is being used.
  		SkipIPForwardingCheck: isNetstack,
-+        WhitePublicKeyNodes: opts.WhitePublicKeyNodes,
++		WhiteListEnabled:      b.whiteListEnabled || opts.WhiteListEnabled,
++		WhitePublicKeyNodes: func() set.Set[key.NodePublic] {
++			if b.whiteListEnabled {
++				return b.whitePublicKeyNodes
++			}
++			return opts.WhitePublicKeyNodes
++		}(),
  	})
  	if err != nil {
  		return err
-@@ -5929,6 +5934,8 @@ var _ auditlog.Transport = (*controlclient.Auto)(nil)
+@@ -5929,6 +5944,8 @@ var _ auditlog.Transport = (*controlclient.Auto)(nil)
  //
  // b.mu must be held.
  func (b *LocalBackend) setControlClientLocked(cc controlclient.Client) {
@@ -505,7 +583,7 @@ index 11da8c7..6e049b9 100644
  	b.cc = cc
  	b.ccAuto, _ = cc.(*controlclient.Auto)
  	if t, ok := b.cc.(auditlog.Transport); ok && b.auditLogger != nil {
-@@ -6155,6 +6162,7 @@ func (b *LocalBackend) setAutoExitNodeIDLockedOnEntry(unlock unlockOnce) (newPre
+@@ -6155,6 +6172,7 @@ func (b *LocalBackend) setAutoExitNodeIDLockedOnEntry(unlock unlockOnce) (newPre
  	return newPrefs
  }
  

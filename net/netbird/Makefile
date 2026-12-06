@@ -10,7 +10,7 @@ PKG_HASH:=cef8ef4f602fc0c4e6e23b0145a50bb9e5581e5169c75ee343f4304f61a70812
 
 PKG_CONFIG_DEPENDS:=CONFIG_NETBIRD_COMPRESS_UPX
 
-PKG_BUILD_DEPENDS:=golang/host upx/host
+PKG_BUILD_DEPENDS:=golang/host $(if $(CONFIG_NETBIRD_COMPRESS_UPX),upx/host)
 PKG_BUILD_PARALLEL:=1
 PKG_USE_MIPS16:=0
 
@@ -34,7 +34,7 @@ define Package/netbird
   SUBMENU:=VPN
   TITLE:=Connect your devices into a single secure private WireGuard®-based mesh network
   URL:=https://github.com/netbirdio/netbird
-  DEPENDS:=$(GO_ARCH_DEPENDS)
+  DEPENDS:=$(GO_ARCH_DEPENDS) +ca-bundle +kmod-tun
 endef
 
 define Build/Compile
@@ -45,7 +45,7 @@ endif
 endef
 
 define Package/netbird/conffiles
-/etc/netbird/config.json
+/etc/netbird/
 endef
 
 define Package/netbird/install

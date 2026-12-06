@@ -3,21 +3,66 @@
 script_action=${1}
 
 logfile_path() {
+    local configfile raw_path resolved_dir base_name canonical
     configfile=$(uci -q get mosdns.config.configfile)
     if [ "$configfile" = "/var/etc/mosdns.json" ]; then
-        uci -q get mosdns.config.log_file
+        raw_path=$(uci -q get mosdns.config.log_file)
     else
-        [ ! -f /etc/mosdns/config_custom.yaml ] && exit 1
-        awk '/^log:/{f=1;next}f==1{if($0~/file:/){print;exit}if($0~/^[^ ]/)exit}' /etc/mosdns/config_custom.yaml | grep -Eo "/[^'\"]+"
+        [ ! -f /etc/mosdns/config_custom.yaml ] && return 1
+        raw_path=$(awk '/^log:/{f=1;next}f==1{if($0~/file:/){print;exit}if($0~/^[^ ]/)exit}' /etc/mosdns/config_custom.yaml | grep -Eo "/[^'\"[:space:]]+" | head -n 1)
     fi
+    [ -n "$raw_path" ] || return 1
+    case "$raw_path" in
+        *..*|*[[:space:]]*|*\**|*\?*|*\[*|*\]*)
+            return 1
+            ;;
+    esac
+    resolved_dir=$(dirname "$raw_path")
+    base_name=$(basename "$raw_path")
+    [ -n "$base_name" ] && [ "$base_name" != "." ] && [ "$base_name" != ".." ] || return 1
+    if command -v readlink >/dev/null 2>&1 && [ -d "$resolved_dir" ]; then
+        resolved_dir=$(readlink -f "$resolved_dir" 2>/dev/null) || return 1
+    fi
+    canonical="${resolved_dir%/}/$base_name"
+    case "$canonical" in
+        /var/log/*|/tmp/*)
+            printf '%s\n' "$canonical"
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
 }
 
 print_logfile() {
-    cat $(logfile_path);
+    local path
+    path="$(logfile_path)" || return 1
+    [ -n "$path" ] && [ ! -L "$path" ] || return 1
+    [ -f "$path" ] || return 0
+    cat -- "$path"
 }
 
 clean_logfile() {
-    true > $(logfile_path);
+    local path
+    path="$(logfile_path)" || return 1
+    [ -n "$path" ] && [ ! -L "$path" ] || return 1
+    true > "$path"
+}
+
+get_github_proxy_prefix() {
+    local gh_proxy
+    gh_proxy=$(uci -q get mosdns.config.github_proxy)
+    [ -n "$gh_proxy" ] || return 0
+    case "$gh_proxy" in
+        *[[:space:]]*) return 1 ;;
+    esac
+    if echo "$gh_proxy" | grep -Eq '^https://[A-Za-z0-9._-]+(:[0-9]+)?(/.*)?$'; then
+        printf '%s/\n' "${gh_proxy%/}"
+        return 0
+    fi
+    echo "Invalid github_proxy URL ignored: $gh_proxy" >&2
+    return 1
 }
 
 get_curl_resolve_args() {
@@ -58,11 +103,12 @@ get_curl_resolve_args() {
     ')
 
     local resolve_str=""
-    local target_ip="${ip:-119.29.29.29}"
-    if [ -n "$port" ] && [ "$port" != "443" ] && [ "$port" != "80" ]; then
-        resolve_str="--resolve $host:$port:$target_ip --resolve $host:443:$target_ip --resolve $host:80:$target_ip"
-    else
-        resolve_str="--resolve $host:443:$target_ip --resolve $host:80:$target_ip"
+    if [ -n "$ip" ]; then
+        if [ -n "$port" ] && [ "$port" != "443" ] && [ "$port" != "80" ]; then
+            resolve_str="--resolve $host:$port:$ip --resolve $host:443:$ip --resolve $host:80:$ip"
+        else
+            resolve_str="--resolve $host:443:$ip --resolve $host:80:$ip"
+        fi
     fi
 
     # [B-002-Fix] Resolve GitHub redirect domains to prevent curl timeout
@@ -80,9 +126,7 @@ get_curl_resolve_args() {
                 END { print ip }
             ')
             if [ -n "$e_ip" ]; then
-                resolve_str="$resolve_str --resolve $ed:443:$e_ip --resolve $ed:80:$e_ip"
-            else
-                resolve_str="$resolve_str --resolve $ed:443:119.29.29.29 --resolve $ed:80:119.29.29.29"
+                resolve_str="${resolve_str:+$resolve_str }--resolve $ed:443:$e_ip --resolve $ed:80:$e_ip"
             fi
         done
     fi
@@ -116,19 +160,23 @@ interface_dns() (
 )
 
 get_adlist() (
+    mkdir -p /var/lock 2>/dev/null
+    exec 6>/var/lock/mosdns_adlist_dir.lock
+    flock -x 6 2>/dev/null || true
     adblock=$(uci -q get mosdns.config.adblock)
     if [ "$adblock" = 1 ]; then
         mkdir -p /etc/mosdns/rule/adlist
         ad_source=$(uci -q get mosdns.config.ad_source)
         for url in $ad_source;
         do
-            if [ $(echo $url) = 'geosite.dat' ]; then
+            if [ "$url" = 'geosite.dat' ]; then
                 echo "/var/mosdns/geosite_category-ads-all.txt"
             elif echo "$url" | grep -Eq "^file://" ; then
-                echo "$url" | sed 's/file:\/\///'
+                echo "$url" | sed 's/^file:\/\///'
             else
-                echo "/etc/mosdns/rule/adlist/$(basename $url)"
-                [ ! -f "/etc/mosdns/rule/adlist/$(basename $url)" ] && touch /etc/mosdns/rule/adlist/$(basename $url)
+                bn=$(basename -- "$url")
+                echo "/etc/mosdns/rule/adlist/$bn"
+                [ ! -f "/etc/mosdns/rule/adlist/$bn" ] && touch "/etc/mosdns/rule/adlist/$bn"
             fi
         done
     else
@@ -177,16 +225,15 @@ adlist_update() {
         if [ "$url" != "geosite.dat" ] && ! echo "$url" | grep -Eq "^file://"; then
             has_update=1
             echo "$url" >> "$AD_TMPDIR/.ad_source"
-            filename=$(basename "$url")
+            filename=$(basename -- "$url")
             mirror=""
             if echo "$url" | grep -Eq "^https://raw.githubusercontent.com"; then
-                gh_proxy=$(uci -q get mosdns.config.github_proxy)
-                [ -n "$gh_proxy" ] && mirror="${gh_proxy%/}/"
+                mirror=$(get_github_proxy_prefix) || mirror=""
             fi
             full_url="$mirror$url"
             resolve_args=$(get_curl_resolve_args "$full_url")
             echo -e "Downloading $full_url"
-            if ! curl $resolve_args --connect-timeout 5 -m 90 --ipv4 -kfSLo "$AD_TMPDIR/$filename" "$full_url"; then
+            if ! curl $resolve_args --connect-timeout 5 -m 90 --ipv4 -fSLo "$AD_TMPDIR/$filename" -- "$full_url"; then
                 echo -e "\e[1;31mRules download failed: $full_url"
                 has_update=0
                 trap - INT TERM
@@ -200,12 +247,23 @@ adlist_update() {
     src_tmp="/etc/mosdns/rule/.ad_source.new.$$"
     if [ "$has_update" -eq 1 ]; then
         new_dir="/etc/mosdns/rule/adlist.new.$$"
-        rm -rf "$new_dir"
+        local old_dir="/etc/mosdns/rule/adlist.old.$$"
+        rm -rf "$new_dir" "$old_dir"
         mkdir -p "$new_dir"
         if \cp -a "$AD_TMPDIR"/* "$new_dir/"; then
             rm -f "$new_dir/.ad_source"
-            [ -d /etc/mosdns/rule/adlist ] && rm -rf /etc/mosdns/rule/adlist
-            if ! mv "$new_dir" /etc/mosdns/rule/adlist; then
+            if ! (
+                exec 6>/var/lock/mosdns_adlist_dir.lock
+                flock -x 6 2>/dev/null || true
+                if [ -d /etc/mosdns/rule/adlist ]; then
+                    mv /etc/mosdns/rule/adlist "$old_dir" || exit 1
+                fi
+                if ! mv "$new_dir" /etc/mosdns/rule/adlist; then
+                    [ -d "$old_dir" ] && mv "$old_dir" /etc/mosdns/rule/adlist
+                    exit 1
+                fi
+                rm -rf "$old_dir"
+            ); then
                 echo -e "[UPD-B003-②] ⚠️ Failed to move adlist files."
                 has_update=0
                 trap - INT TERM
@@ -250,14 +308,13 @@ geodat_update() (
         rm -rf "$work_dir"
         mkdir -p "$work_dir" || exit 1
     }
-    gh_proxy=$(uci -q get mosdns.config.github_proxy)
-    [ -n "$gh_proxy" ] && mirror="${gh_proxy%/}/"
+    mirror=$(get_github_proxy_prefix) || mirror=""
     # geoip.dat - cn-private
     geoip_type=$(uci -q get mosdns.config.geoip_type || echo "geoip-only-cn-private")
     geoip_url="${mirror}https://github.com/Loyalsoldier/geoip/releases/latest/download/${geoip_type}.dat"
     geoip_args=$(get_curl_resolve_args "$geoip_url")
     echo -e "Downloading $geoip_url"
-    curl $geoip_args --connect-timeout 5 -m 120 --ipv4 -kfSLo "$work_dir/geoip.dat" "$geoip_url"
+    curl $geoip_args --connect-timeout 5 -m 120 --ipv4 -fSLo "$work_dir/geoip.dat" -- "$geoip_url"
     if [ $? -ne 0 ]; then
         echo -e "[UPD-B001-②] ⚠️ geoip.dat download failed."
         rm -rf "$work_dir"
@@ -267,7 +324,7 @@ geodat_update() (
     geosum_url="${mirror}https://github.com/Loyalsoldier/geoip/releases/latest/download/${geoip_type}.dat.sha256sum"
     geosum_args=$(get_curl_resolve_args "$geosum_url")
     echo -e "Downloading $geosum_url"
-    curl $geosum_args --connect-timeout 5 -m 20 --ipv4 -kfSLo "$work_dir/geoip.dat.sha256sum" "$geosum_url"
+    curl $geosum_args --connect-timeout 5 -m 20 --ipv4 -fSLo "$work_dir/geoip.dat.sha256sum" -- "$geosum_url"
     if [ $? -ne 0 ]; then
         echo -e "[UPD-B001-③] ⚠️ geoip.dat.sha256sum download failed."
         rm -rf "$work_dir"
@@ -283,7 +340,7 @@ geodat_update() (
     geosite_url="${mirror}https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat"
     geosite_args=$(get_curl_resolve_args "$geosite_url")
     echo -e "Downloading $geosite_url"
-    curl $geosite_args --connect-timeout 5 -m 120 --ipv4 -kfSLo "$work_dir/geosite.dat" "$geosite_url"
+    curl $geosite_args --connect-timeout 5 -m 120 --ipv4 -fSLo "$work_dir/geosite.dat" -- "$geosite_url"
     if [ $? -ne 0 ]; then
         echo -e "[UPD-B001-④] ⚠️ geosite.dat download failed."
         rm -rf "$work_dir"
@@ -293,7 +350,7 @@ geodat_update() (
     geositesum_url="${mirror}https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat.sha256sum"
     geositesum_args=$(get_curl_resolve_args "$geositesum_url")
     echo -e "Downloading $geositesum_url"
-    curl $geositesum_args --connect-timeout 5 -m 20 --ipv4 -kfSLo "$work_dir/geosite.dat.sha256sum" "$geositesum_url"
+    curl $geositesum_args --connect-timeout 5 -m 20 --ipv4 -fSLo "$work_dir/geosite.dat.sha256sum" -- "$geositesum_url"
     if [ $? -ne 0 ]; then
         echo -e "[UPD-B001-⑤] ⚠️ geosite.dat.sha256sum download failed."
         rm -rf "$work_dir"
@@ -328,7 +385,10 @@ restart_service() {
 }
 
 flush_cache() {
-    curl -s 127.0.0.1:$(uci -q get mosdns.config.listen_port_api)/plugins/lazy_cache/flush || exit 1
+    local api_port
+    api_port=$(uci -q get mosdns.config.listen_port_api)
+    [ -n "$api_port" ] || api_port="9091"
+    curl -fsS -- "http://127.0.0.1:${api_port}/plugins/lazy_cache/flush" || exit 1
 }
 
 v2dat_dump() {
