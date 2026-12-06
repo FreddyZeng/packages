@@ -48,6 +48,7 @@ mosdns_lock() {
 		wait_sec=$((wait_sec + 1))
 		if [ "$wait_sec" -ge 30 ]; then
 			mosdns_diag_log "WARN: failed to acquire lock $MOSDNS_LOCK within 30s"
+			exec 9>&-
 			return 1
 		fi
 		sleep 1
@@ -57,6 +58,7 @@ mosdns_lock() {
 
 mosdns_unlock() {
 	flock -u 9 2>/dev/null || true
+	exec 9>&- 2>/dev/null || true
 }
 
 get_config() {
@@ -732,10 +734,10 @@ restore_setting() {
 redirect_setting() {
 	local target_port target_server cur_server cur_noresolv cur_rebind cur_cachesize changed=0
 	if [ "${CONF}" = "/var/etc/mosdns.json" ]; then
-		target_port="$listen_port"
+		target_port="${listen_port:-5335}"
 	else
-		target_port="$(awk -F'[:" ]+' '/^\s+listen:/{for(i=1;i<=NF;i++){if($i~/^[0-9]+$/){print $i;exit}}}' "$CONF")"
-		[ -n "$target_port" ] || target_port="$listen_port"
+		[ -r "$CONF" ] && target_port="$(awk -F'[:\"'\'' \t]+' '/^[[:space:]]+listen:/{sub(/#.*/,"");for(i=NF;i>=2;i--){if($i~/^[0-9]+$/ && $i>0){print $i;exit}}}' "$CONF")"
+		[ -n "$target_port" ] || target_port="${listen_port:-5335}"
 	fi
 	target_server="127.0.0.1#$target_port"
 	cur_server="$(uci -q get dhcp.@dnsmasq[0].server)"
@@ -761,7 +763,7 @@ redirect_setting() {
 }
 
 reload_dnsmasq() {
-	/etc/init.d/dnsmasq reload
+	/etc/init.d/dnsmasq reload 9>&- 1000>&-
 }
 
 reload_service() {
@@ -773,7 +775,7 @@ reload_service() {
 
 setcron() {
 	sed -i '/mosdns.sh/d' $CRON_FILE 2>/dev/null
-	[ "$geo_auto_update" -eq 1 ] && echo "0 $geo_update_day_time * * $geo_update_week_time $MOSDNS_SCRIPT geodata" >> $CRON_FILE
+	[ "${geo_auto_update:-0}" -eq 1 ] && echo "0 $geo_update_day_time * * $geo_update_week_time $MOSDNS_SCRIPT geodata" >> $CRON_FILE
 	crontab $CRON_FILE
 }
 
@@ -790,8 +792,8 @@ start_service() {
 	mosdns_lock || return 1
 	config_load "mosdns"
 	config_foreach get_config "mosdns"
-	if [ "$enabled" -ne 1 ]; then
-		mosdns_diag_log "start_service: mosdns disabled (enabled=$enabled)"
+	if [ "${enabled:-0}" -ne 1 ]; then
+		mosdns_diag_log "start_service: mosdns disabled (enabled=${enabled:-0})"
 		mosdns_unlock
 		return 1
 	fi
@@ -842,19 +844,21 @@ start_service() {
 	procd_set_param stderr 1
 	procd_set_param respawn 3600 5 10
 	procd_close_instance mosdns
-	if [ "$redirect" -ne 1 ] && [ -f "/etc/mosdns/redirect.lock" ]; then
+	mkdir -p /var/run 2>/dev/null
+	touch /var/run/mosdns.started 2>/dev/null || true
+	if [ "${redirect:-0}" -ne 1 ] && [ -f "/etc/mosdns/redirect.lock" ]; then
 		restore_setting
 		reload_dnsmasq
-	elif [ "$redirect" -eq 1 ]; then
+	elif [ "${redirect:-0}" -eq 1 ]; then
 		redirect_setting
-		if [ $? -eq 1 ] || ! pgrep -x dnsmasq >/dev/null 2>&1; then
+		if [ $? -eq 1 ] || ! pidof dnsmasq >/dev/null 2>&1; then
 			reload_dnsmasq
 		fi
 	fi
 	mosdns_diag_log "start_service: procd instance registered (port=$listen_port)"
 	# Update Adlist
 	update_list=0
-	if [ "$adblock" -eq 1 ]; then
+	if [ "${adblock:-0}" -eq 1 ]; then
 		if [ -f "/etc/mosdns/rule/.ad_source" ]; then
 			for url in $ad_source;
 			do
@@ -870,7 +874,7 @@ start_service() {
 			update_list=1
 		fi
 	fi
-	[ "$update_list" -eq 1 ] && $MOSDNS_SCRIPT adlist_update >/dev/null 2>&1 9>&- &
+	[ "${update_list:-0}" -eq 1 ] && $MOSDNS_SCRIPT adlist_update >/dev/null 2>&1 9>&- 1000>&- &
 	mosdns_unlock
 }
 
@@ -878,8 +882,8 @@ stop_service() {
 	mosdns_lock || true
 	config_load "mosdns"
 	config_foreach get_config "mosdns"
-	mosdns_diag_log "stop_service: enabled=$enabled"
-	if [ "$enabled" -eq "0" ] && [ -f "/etc/mosdns/redirect.lock" ]; then
+	mosdns_diag_log "stop_service: enabled=${enabled:-0}"
+	if [ "${enabled:-0}" -eq 0 ] && [ -f "/etc/mosdns/redirect.lock" ]; then
 		restore_setting
 		reload_dnsmasq
 	fi

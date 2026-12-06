@@ -23,9 +23,30 @@ clean_logfile() {
 get_curl_resolve_args() {
     local url="$1"
     local dns_server="119.29.29.29"
-    local domain=$(echo "$url" | awk -F/ '{print $3}')
-    [ -z "$domain" ] && return
-    local ip=$(nslookup "$domain" "$dns_server" 2>/dev/null | awk -v dns="$dns_server" '
+    local authority=$(echo "$url" | awk -F/ '{print $3}')
+    authority="${authority##*@}"
+    local host="" port=""
+    case "$authority" in
+        \[*\]*)
+            return 0
+            ;;
+        *:*)
+            host="${authority%%:*}"
+            port="${authority##*:}"
+            ;;
+        *)
+            host="$authority"
+            ;;
+    esac
+    case "$port" in
+        ""|*[!0-9]*) port="" ;;
+    esac
+    [ -z "$host" ] && return 0
+    case "$host" in
+        *[!0-9.]*) ;;
+        *) return 0 ;;
+    esac
+    local ip=$(nslookup "$host" "$dns_server" 2>/dev/null | awk -v dns="$dns_server" '
         /Address/ {
             for(i=1; i<=NF; i++) {
                 if ($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $i != dns && $i != "127.0.0.1" && $i != "0.0.0.0") {
@@ -35,16 +56,17 @@ get_curl_resolve_args() {
         }
         END { print ip }
     ')
-    
+
     local resolve_str=""
-    if [ -n "$ip" ]; then
-        resolve_str="--resolve $domain:443:$ip --resolve $domain:80:$ip"
+    local target_ip="${ip:-119.29.29.29}"
+    if [ -n "$port" ] && [ "$port" != "443" ] && [ "$port" != "80" ]; then
+        resolve_str="--resolve $host:$port:$target_ip --resolve $host:443:$target_ip --resolve $host:80:$target_ip"
     else
-        resolve_str="--resolve $domain:443:119.29.29.29 --resolve $domain:80:119.29.29.29"
+        resolve_str="--resolve $host:443:$target_ip --resolve $host:80:$target_ip"
     fi
 
     # [B-002-Fix] Resolve GitHub redirect domains to prevent curl timeout
-    if [ "$domain" = "github.com" ] || [ "$domain" = "raw.githubusercontent.com" ]; then
+    if [ "$host" = "github.com" ] || [ "$host" = "raw.githubusercontent.com" ]; then
         local extra_domains="release-assets.githubusercontent.com objects.githubusercontent.com"
         for ed in $extra_domains; do
             local e_ip=$(nslookup "$ed" "$dns_server" 2>/dev/null | awk -v dns="$dns_server" '
@@ -116,127 +138,193 @@ get_adlist() (
     fi
 )
 
+adlist_cleanup() {
+    [ -n "$AD_TMPDIR" ] && rm -rf "$AD_TMPDIR"
+    [ -n "$new_dir" ] && rm -rf "$new_dir"
+    [ -n "$src_tmp" ] && rm -rf "$src_tmp"
+    flock -u 8 2>/dev/null || true
+    exec 8>&- 2>/dev/null || true
+}
+
 adlist_update() {
-    [ "$(uci -q get mosdns.config.adblock)" != 1 ] && return 0
-    lock_file=/var/lock/mosdns_ad_update.lock
-    ad_source=$(uci -q get mosdns.config.ad_source)
-    : > /etc/mosdns/rule/.ad_source
-    if [ -f "$lock_file" ]; then
-        has_update=0
-        exit 0
-    else
-        : > $lock_file
-    fi
-    AD_TMPDIR=$(mktemp -d) || exit 1
     has_update=0
-    for url in $ad_source;
-    do
-        if [ "$url" != "geosite.dat" ] && [ $(echo "$url" | grep -c -E "^file://") -eq 0 ]; then
+    [ "$(uci -q get mosdns.config.adblock)" != 1 ] && return 0
+    local lock_file=/var/lock/mosdns_ad_update.lock
+    mkdir -p /var/lock 2>/dev/null
+    exec 8>"$lock_file"
+    if ! flock -xn 8 2>/dev/null; then
+        exec 8>&- 2>/dev/null || true
+        return 0
+    fi
+
+    local ad_source AD_TMPDIR="" new_dir="" src_tmp="" gh_proxy mirror url filename full_url resolve_args
+    trap 'adlist_cleanup; trap - INT TERM; exit 130' INT
+    trap 'adlist_cleanup; trap - INT TERM; exit 143' TERM
+
+    ad_source=$(uci -q get mosdns.config.ad_source)
+    AD_TMPDIR=$(mktemp -d /tmp/mosdns_adlist.XXXXXX 2>/dev/null) || {
+        AD_TMPDIR="/tmp/mosdns_adlist.$$"
+        rm -rf "$AD_TMPDIR"
+        mkdir -p "$AD_TMPDIR" || {
+            trap - INT TERM
+            adlist_cleanup
+            return 1
+        }
+    }
+    : > "$AD_TMPDIR/.ad_source"
+
+    for url in $ad_source; do
+        if [ "$url" != "geosite.dat" ] && ! echo "$url" | grep -Eq "^file://"; then
             has_update=1
-            echo "$url" >> /etc/mosdns/rule/.ad_source
-            filename=$(basename $url)
-            if echo "$url" | grep -Eq "^https://raw.githubusercontent.com" ; then
-                [ -n "$(uci -q get mosdns.config.github_proxy)" ] && mirror="$(uci -q get mosdns.config.github_proxy)/"
-            else
-                mirror=""
+            echo "$url" >> "$AD_TMPDIR/.ad_source"
+            filename=$(basename "$url")
+            mirror=""
+            if echo "$url" | grep -Eq "^https://raw.githubusercontent.com"; then
+                gh_proxy=$(uci -q get mosdns.config.github_proxy)
+                [ -n "$gh_proxy" ] && mirror="${gh_proxy%/}/"
             fi
-            local full_url="$mirror$url"
-            local resolve_args=$(get_curl_resolve_args "$full_url")
+            full_url="$mirror$url"
+            resolve_args=$(get_curl_resolve_args "$full_url")
             echo -e "Downloading $full_url"
-            curl $resolve_args --connect-timeout 5 -m 90 --ipv4 -kfSLo "$AD_TMPDIR/$filename" "$full_url"
+            if ! curl $resolve_args --connect-timeout 5 -m 90 --ipv4 -kfSLo "$AD_TMPDIR/$filename" "$full_url"; then
+                echo -e "\e[1;31mRules download failed: $full_url"
+                has_update=0
+                trap - INT TERM
+                adlist_cleanup
+                return 1
+            fi
         fi
     done
-    if [ $? -ne 0 ]; then
-        echo -e "\e[1;31mRules download failed."
-        rm -rf "$AD_TMPDIR" "$lock_file"
-        exit 1
-    else
-        [ $has_update -eq 1 ] && {
-            mkdir -p /etc/mosdns/rule/adlist.new
-            \cp -a "$AD_TMPDIR"/* /etc/mosdns/rule/adlist.new/
-            if [ $? -eq 0 ]; then
-                [ -d /etc/mosdns/rule/adlist ] && rm -rf /etc/mosdns/rule/adlist
-                mv /etc/mosdns/rule/adlist.new /etc/mosdns/rule/adlist
-            else
-                echo -e "[UPD-B003-②] ⚠️ Failed to copy adlist files."
-                rm -rf /etc/mosdns/rule/adlist.new
+
+    mkdir -p /etc/mosdns/rule
+    src_tmp="/etc/mosdns/rule/.ad_source.new.$$"
+    if [ "$has_update" -eq 1 ]; then
+        new_dir="/etc/mosdns/rule/adlist.new.$$"
+        rm -rf "$new_dir"
+        mkdir -p "$new_dir"
+        if \cp -a "$AD_TMPDIR"/* "$new_dir/"; then
+            rm -f "$new_dir/.ad_source"
+            [ -d /etc/mosdns/rule/adlist ] && rm -rf /etc/mosdns/rule/adlist
+            if ! mv "$new_dir" /etc/mosdns/rule/adlist; then
+                echo -e "[UPD-B003-②] ⚠️ Failed to move adlist files."
+                has_update=0
+                trap - INT TERM
+                adlist_cleanup
+                return 1
             fi
-        }
+            new_dir=""
+            \cp -f "$AD_TMPDIR/.ad_source" "$src_tmp" && mv -f "$src_tmp" /etc/mosdns/rule/.ad_source && src_tmp=""
+        else
+            echo -e "[UPD-B003-②] ⚠️ Failed to copy adlist files."
+            has_update=0
+            trap - INT TERM
+            adlist_cleanup
+            return 1
+        fi
+    else
+        \cp -f "$AD_TMPDIR/.ad_source" "$src_tmp" && mv -f "$src_tmp" /etc/mosdns/rule/.ad_source && src_tmp=""
     fi
-    rm -rf "$AD_TMPDIR" "$lock_file"
+
+    trap - INT TERM
+    adlist_cleanup
+    return 0
 }
 
 geodat_update() (
-    TMPDIR=$(mktemp -d) || exit 1
-    [ -n "$(uci -q get mosdns.config.github_proxy)" ] && mirror="$(uci -q get mosdns.config.github_proxy)/"
+    lock_file=/var/lock/mosdns_geodat_update.lock
+    work_dir=""
+    v2ray_tmp=""
+    gh_proxy=""
+    mirror=""
+    mkdir -p /var/lock 2>/dev/null
+    exec 7>"$lock_file"
+    if ! flock -xn 7 2>/dev/null; then
+        echo "GeoData update already in progress." >&2
+        exit 1
+    fi
+    trap 'rc=$?; [ -n "$work_dir" ] && rm -rf "$work_dir"; [ -n "$v2ray_tmp" ] && rm -rf "$v2ray_tmp"; trap - EXIT INT TERM; exit $rc' EXIT
+    trap '[ -n "$work_dir" ] && rm -rf "$work_dir"; [ -n "$v2ray_tmp" ] && rm -rf "$v2ray_tmp"; trap - EXIT INT TERM; exit 130' INT
+    trap '[ -n "$work_dir" ] && rm -rf "$work_dir"; [ -n "$v2ray_tmp" ] && rm -rf "$v2ray_tmp"; trap - EXIT INT TERM; exit 143' TERM
+    work_dir=$(mktemp -d /tmp/mosdns_geodat.XXXXXX 2>/dev/null) || {
+        work_dir="/tmp/mosdns_geodat.$$"
+        rm -rf "$work_dir"
+        mkdir -p "$work_dir" || exit 1
+    }
+    gh_proxy=$(uci -q get mosdns.config.github_proxy)
+    [ -n "$gh_proxy" ] && mirror="${gh_proxy%/}/"
     # geoip.dat - cn-private
     geoip_type=$(uci -q get mosdns.config.geoip_type || echo "geoip-only-cn-private")
-    local geoip_url="${mirror}https://github.com/Loyalsoldier/geoip/releases/latest/download/${geoip_type}.dat"
-    local geoip_args=$(get_curl_resolve_args "$geoip_url")
+    geoip_url="${mirror}https://github.com/Loyalsoldier/geoip/releases/latest/download/${geoip_type}.dat"
+    geoip_args=$(get_curl_resolve_args "$geoip_url")
     echo -e "Downloading $geoip_url"
-    curl $geoip_args --connect-timeout 5 -m 120 --ipv4 -kfSLo "$TMPDIR/geoip.dat" "$geoip_url"
+    curl $geoip_args --connect-timeout 5 -m 120 --ipv4 -kfSLo "$work_dir/geoip.dat" "$geoip_url"
     if [ $? -ne 0 ]; then
         echo -e "[UPD-B001-②] ⚠️ geoip.dat download failed."
-        rm -rf "$TMPDIR"
+        rm -rf "$work_dir"
         exit 1
     fi
     # checksum - geoip.dat
-    local geosum_url="${mirror}https://github.com/Loyalsoldier/geoip/releases/latest/download/${geoip_type}.dat.sha256sum"
-    local geosum_args=$(get_curl_resolve_args "$geosum_url")
+    geosum_url="${mirror}https://github.com/Loyalsoldier/geoip/releases/latest/download/${geoip_type}.dat.sha256sum"
+    geosum_args=$(get_curl_resolve_args "$geosum_url")
     echo -e "Downloading $geosum_url"
-    curl $geosum_args --connect-timeout 5 -m 20 --ipv4 -kfSLo "$TMPDIR/geoip.dat.sha256sum" "$geosum_url"
+    curl $geosum_args --connect-timeout 5 -m 20 --ipv4 -kfSLo "$work_dir/geoip.dat.sha256sum" "$geosum_url"
     if [ $? -ne 0 ]; then
         echo -e "[UPD-B001-③] ⚠️ geoip.dat.sha256sum download failed."
-        rm -rf "$TMPDIR"
+        rm -rf "$work_dir"
         exit 1
     fi
-    if [ "$(sha256sum "$TMPDIR/geoip.dat" | awk '{print $1}')" != "$(cat "$TMPDIR/geoip.dat.sha256sum" | awk '{print $1}')" ]; then
+    if [ "$(sha256sum "$work_dir/geoip.dat" | awk '{print $1}')" != "$(cat "$work_dir/geoip.dat.sha256sum" | awk '{print $1}')" ]; then
         echo -e "\e[1;31mgeoip.dat checksum error"
-        rm -rf "$TMPDIR"
+        rm -rf "$work_dir"
         exit 1
     fi
 
     # geosite.dat
-    local geosite_url="${mirror}https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat"
-    local geosite_args=$(get_curl_resolve_args "$geosite_url")
+    geosite_url="${mirror}https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat"
+    geosite_args=$(get_curl_resolve_args "$geosite_url")
     echo -e "Downloading $geosite_url"
-    curl $geosite_args --connect-timeout 5 -m 120 --ipv4 -kfSLo "$TMPDIR/geosite.dat" "$geosite_url"
+    curl $geosite_args --connect-timeout 5 -m 120 --ipv4 -kfSLo "$work_dir/geosite.dat" "$geosite_url"
     if [ $? -ne 0 ]; then
         echo -e "[UPD-B001-④] ⚠️ geosite.dat download failed."
-        rm -rf "$TMPDIR"
+        rm -rf "$work_dir"
         exit 1
     fi
     # checksum - geosite.dat
-    local geositesum_url="${mirror}https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat.sha256sum"
-    local geositesum_args=$(get_curl_resolve_args "$geositesum_url")
+    geositesum_url="${mirror}https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat.sha256sum"
+    geositesum_args=$(get_curl_resolve_args "$geositesum_url")
     echo -e "Downloading $geositesum_url"
-    curl $geositesum_args --connect-timeout 5 -m 20 --ipv4 -kfSLo "$TMPDIR/geosite.dat.sha256sum" "$geositesum_url"
+    curl $geositesum_args --connect-timeout 5 -m 20 --ipv4 -kfSLo "$work_dir/geosite.dat.sha256sum" "$geositesum_url"
     if [ $? -ne 0 ]; then
         echo -e "[UPD-B001-⑤] ⚠️ geosite.dat.sha256sum download failed."
-        rm -rf "$TMPDIR"
+        rm -rf "$work_dir"
         exit 1
     fi
-    if [ "$(sha256sum "$TMPDIR/geosite.dat" | awk '{print $1}')" != "$(cat "$TMPDIR/geosite.dat.sha256sum" | awk '{print $1}')" ]; then
+    if [ "$(sha256sum "$work_dir/geosite.dat" | awk '{print $1}')" != "$(cat "$work_dir/geosite.dat.sha256sum" | awk '{print $1}')" ]; then
         echo -e "\e[1;31mgeosite.dat checksum error"
-        rm -rf "$TMPDIR"
+        rm -rf "$work_dir"
         exit 1
     fi
-    rm -rf "$TMPDIR"/*.sha256sum
-    mkdir -p /usr/share/v2ray_tmp
-    \cp -a "$TMPDIR"/* /usr/share/v2ray_tmp/
-    if [ $? -ne 0 ]; then
-        echo -e "[UPD-B004-①] ⚠️ Failed to copy dat files to /usr/share/v2ray_tmp"
-        rm -rf "$TMPDIR" /usr/share/v2ray_tmp
+    rm -rf "$work_dir"/*.sha256sum
+    v2ray_tmp="/usr/share/v2ray_tmp.$$"
+    rm -rf "$v2ray_tmp"
+    mkdir -p "$v2ray_tmp"
+    if ! \cp -a "$work_dir/geoip.dat" "$work_dir/geosite.dat" "$v2ray_tmp/"; then
+        echo -e "[UPD-B004-①] ⚠️ Failed to copy dat files to $v2ray_tmp"
+        rm -rf "$work_dir" "$v2ray_tmp"
         exit 1
     fi
     mkdir -p /usr/share/v2ray
-    mv -f /usr/share/v2ray_tmp/geoip.dat /usr/share/v2ray/geoip.dat
-    mv -f /usr/share/v2ray_tmp/geosite.dat /usr/share/v2ray/geosite.dat
-    rm -rf "$TMPDIR" /usr/share/v2ray_tmp
+    if ! mv -f "$v2ray_tmp/geoip.dat" /usr/share/v2ray/geoip.dat || \
+       ! mv -f "$v2ray_tmp/geosite.dat" /usr/share/v2ray/geosite.dat; then
+        echo -e "[UPD-B004-②] ⚠️ Failed to install dat files to /usr/share/v2ray"
+        rm -rf "$work_dir" "$v2ray_tmp"
+        exit 1
+    fi
+    rm -rf "$work_dir" "$v2ray_tmp"
 )
 
 restart_service() {
-    /etc/init.d/mosdns restart
+    /etc/init.d/mosdns restart 7>&- 8>&-
 }
 
 flush_cache() {
@@ -254,35 +342,60 @@ v2dat_dump() {
     # Atomic staging directory prevents deleting/truncating live /var/mosdns/geo*.txt
     # while a running mosdns instance or concurrent reload reads them.
     local stage_dir="/var/mosdns/.stage.$$"
+    local unpack_ok=1
     rm -rf "$stage_dir"
     mkdir -p "$stage_dir" || return 1
     if [ "$configfile" = "/var/etc/mosdns.json" ]; then
         # default config
-        v2dat unpack geoip -o "$stage_dir" -f cn "$v2dat_dir/geoip.dat"
-        v2dat unpack geosite -o "$stage_dir" -f cn -f apple -f 'geolocation-!cn' "$v2dat_dir/geosite.dat"
-        [ "$adblock" = 1 ] && [ $(echo "$ad_source" | grep -c geosite.dat) -ge '1' ] && v2dat unpack geosite -o "$stage_dir" -f category-ads-all "$v2dat_dir/geosite.dat"
+        v2dat unpack geoip -o "$stage_dir" -f cn "$v2dat_dir/geoip.dat" || unpack_ok=0
+        v2dat unpack geosite -o "$stage_dir" -f cn -f apple -f 'geolocation-!cn' "$v2dat_dir/geosite.dat" || unpack_ok=0
+        if [ "$adblock" = 1 ] && echo "$ad_source" | grep -Fq "geosite.dat"; then
+            v2dat unpack geosite -o "$stage_dir" -f category-ads-all "$v2dat_dir/geosite.dat" || unpack_ok=0
+        fi
         if [ "$streaming_media" = 1 ]; then
-            v2dat unpack geosite -o "$stage_dir" -f netflix -f disney -f hulu "$v2dat_dir/geosite.dat"
+            v2dat unpack geosite -o "$stage_dir" -f netflix -f disney -f hulu "$v2dat_dir/geosite.dat" || unpack_ok=0
         else
-            touch "$stage_dir/geosite_disney.txt" "$stage_dir/geosite_netflix.txt" "$stage_dir/geosite_hulu.txt"
+            touch "$stage_dir/geosite_disney.txt" "$stage_dir/geosite_netflix.txt" "$stage_dir/geosite_hulu.txt" || unpack_ok=0
+        fi
+        if [ "$unpack_ok" -eq 1 ]; then
+            [ -s "$stage_dir/geosite_apple.txt" ] && [ -s "$stage_dir/geosite_geolocation-!cn.txt" ] || unpack_ok=0
+            if [ "$adblock" = 1 ] && echo "$ad_source" | grep -Fq "geosite.dat"; then
+                [ -s "$stage_dir/geosite_category-ads-all.txt" ] || unpack_ok=0
+            fi
+            if [ "$streaming_media" = 1 ]; then
+                [ -s "$stage_dir/geosite_netflix.txt" ] && [ -s "$stage_dir/geosite_disney.txt" ] && [ -s "$stage_dir/geosite_hulu.txt" ] || unpack_ok=0
+            fi
         fi
     else
         # custom config
-        v2dat unpack geoip -o "$stage_dir" -f cn "$v2dat_dir/geoip.dat"
-        v2dat unpack geosite -o "$stage_dir" -f cn -f 'geolocation-!cn' "$v2dat_dir/geosite.dat"
+        v2dat unpack geoip -o "$stage_dir" -f cn "$v2dat_dir/geoip.dat" || unpack_ok=0
+        v2dat unpack geosite -o "$stage_dir" -f cn -f 'geolocation-!cn' "$v2dat_dir/geosite.dat" || unpack_ok=0
         geoip_tags=$(uci -q get mosdns.config.geoip_tags)
         geosite_tags=$(uci -q get mosdns.config.geosite_tags)
-        [ -n "$geoip_tags" ] && v2dat unpack geoip -o "$stage_dir" $(echo "$geoip_tags" | sed -r 's/\S+/-f &/g') "$v2dat_dir/geoip.dat"
-        [ -n "$geosite_tags" ] && v2dat unpack geosite -o "$stage_dir" $(echo "$geosite_tags" | sed -r 's/\S+/-f &/g') "$v2dat_dir/geosite.dat"
+        if [ -n "$geoip_tags" ]; then
+            v2dat unpack geoip -o "$stage_dir" $(echo "$geoip_tags" | sed -r 's/[^[:space:]]+/-f &/g') "$v2dat_dir/geoip.dat" || unpack_ok=0
+        fi
+        if [ -n "$geosite_tags" ]; then
+            v2dat unpack geosite -o "$stage_dir" $(echo "$geosite_tags" | sed -r 's/[^[:space:]]+/-f &/g') "$v2dat_dir/geosite.dat" || unpack_ok=0
+        fi
+        if [ "$unpack_ok" -eq 1 ]; then
+            [ -s "$stage_dir/geosite_geolocation-!cn.txt" ] || unpack_ok=0
+        fi
     fi
-    if [ -s "$stage_dir/geoip_cn.txt" ] && [ -s "$stage_dir/geosite_cn.txt" ]; then
+    if [ "$unpack_ok" -eq 1 ] && [ -s "$stage_dir/geoip_cn.txt" ] && [ -s "$stage_dir/geosite_cn.txt" ]; then
         for f in "$stage_dir"/*.txt; do
-            [ -e "$f" ] && mv -f "$f" /var/mosdns/
+            if [ -e "$f" ]; then
+                mv -f "$f" /var/mosdns/ || {
+                    echo "[INIT-B001-stage] ❌ Failed to promote $f to /var/mosdns/"
+                    rm -rf "$stage_dir"
+                    return 1
+                }
+            fi
         done
         rm -rf "$stage_dir"
         return 0
     else
-        echo "[INIT-B001-stage] ❌ v2dat_dump staging failed (geoip_cn or geosite_cn empty), keeping existing /var/mosdns files"
+        echo "[INIT-B001-stage] ❌ v2dat_dump staging failed (unpack_ok=$unpack_ok), keeping existing /var/mosdns files"
         rm -rf "$stage_dir"
         return 1
     fi
@@ -302,7 +415,13 @@ case $script_action in
         logfile_path
     ;;
     "adlist_update")
-        adlist_update && [ "$has_update" -eq 1 ] && restart_service
+        if adlist_update; then
+            if [ "${has_update:-0}" -eq 1 ]; then
+                restart_service
+            fi
+        else
+            exit 1
+        fi
     ;;
     "flush")
         flush_cache

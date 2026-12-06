@@ -2,6 +2,9 @@
 [ "$ACTION" = "ifup" ] || exit 0
 
 BOOT_DIAG_LOG="/var/log/boot_net_diag.log"
+HOTPLUG_LOCK="/var/lock/mosdns_hotplug.lock"
+BOOT_MARKER="/var/run/mosdns.started"
+
 log_diag() {
 	local up
 	up=$(awk '{print $1}' /proc/uptime 2>/dev/null || echo "0")
@@ -15,9 +18,13 @@ log_diag() {
 	exit 0
 }
 
-# Only react to WAN interfaces; ignore loopback/lan/vpn/docker/wan6 jitter
+# Only react to IPv4 WAN interfaces; ignore loopback/lan/vpn/docker and IPv6 WAN (*6/*v6) jitter
 case "$INTERFACE" in
-	wan|wan[0-9]|wan_[0-9]|wwan*)
+	*6|*v6)
+		log_diag "skip non-wan/ipv6 ifup iface=$INTERFACE dev=$DEVICE"
+		exit 0
+		;;
+	wan*|wwan*|vwan*)
 		;;
 	*)
 		log_diag "skip non-wan ifup iface=$INTERFACE dev=$DEVICE"
@@ -25,17 +32,53 @@ case "$INTERFACE" in
 		;;
 esac
 
-listen_port="$(uci -q get mosdns.config.listen_port)"
-[ -n "$listen_port" ] || listen_port="5335"
+if [ -r /lib/functions/mosdns-health.sh ]; then
+	. /lib/functions/mosdns-health.sh
+fi
+
+get_listen_port() {
+	if command -v mosdns_dns_port >/dev/null 2>&1; then
+		mosdns_dns_port
+		return
+	fi
+	local conf port custom_port
+	port="$(uci -q get mosdns.config.listen_port)"
+	conf="$(uci -q get mosdns.config.configfile)"
+	if [ -n "$conf" ] && [ "$conf" != "/var/etc/mosdns.json" ] && [ -r "$conf" ]; then
+		custom_port="$(awk -F'[:\"'\'' \t]+' '/^[[:space:]]+listen:/{sub(/#.*/,"");for(i=NF;i>=2;i--){if($i~/^[0-9]+$/ && $i>0){print $i;exit}}}' "$conf")"
+		[ -n "$custom_port" ] && port="$custom_port"
+	fi
+	[ -n "$port" ] || port="5335"
+	echo "$port"
+}
+
+is_mosdns_ready() {
+	local port="$1"
+	if command -v mosdns_dns_ready >/dev/null 2>&1; then
+		mosdns_dns_ready
+		return $?
+	fi
+	pidof mosdns >/dev/null 2>&1 || return 1
+	netstat -lunp 2>/dev/null | awk -v port="$port" '
+		$1 ~ /^udp/ && $4 ~ (":" port "$") && $NF ~ /^[0-9]+\/mosdns$/ { found=1 }
+		END { exit !found }
+	'
+}
+
+listen_port="$(get_listen_port)"
 custom_local_dns="$(uci -q get mosdns.config.custom_local_dns)"
 
 mosdns_running=0
-if pgrep -x "mosdns" >/dev/null 2>&1; then
-	if netstat -unlp 2>/dev/null | grep -q ":${listen_port} .*mosdns" || \
-	   netstat -tlnp 2>/dev/null | grep -q ":${listen_port} .*mosdns" || \
-	   netstat -unlp 2>/dev/null | grep -q "/mosdns"; then
-		mosdns_running=1
-	fi
+if is_mosdns_ready "$listen_port"; then
+	mosdns_running=1
+fi
+
+# Early-boot guard: skip racing with S90mosdns before initial boot start completes
+# (while still allowing recovery if mosdns already started once or uptime >= 25s).
+uptime_sec="$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0)"
+if [ "$mosdns_running" -eq 0 ] && [ ! -f "$BOOT_MARKER" ] && [ "${uptime_sec:-0}" -lt 25 ]; then
+	log_diag "skip early-boot ifup iface=$INTERFACE dev=$DEVICE (uptime=${uptime_sec}s, S90mosdns not completed yet)"
+	exit 0
 fi
 
 # If MosDNS is already healthy and using custom static local DNS, do NOT interrupt it
@@ -45,10 +88,16 @@ if [ "$mosdns_running" -eq 1 ] && [ "$custom_local_dns" = "1" ]; then
 	exit 0
 fi
 
-log_diag "trigger async restart on ifup iface=$INTERFACE dev=$DEVICE (running=$mosdns_running custom_local_dns=${custom_local_dns:-0})"
 (
-	# Debounce rapid multi-interface up bursts; init.d/mosdns flock serializes execution
+	mkdir -p /var/lock 2>/dev/null
+	exec 8>"$HOTPLUG_LOCK"
+	if ! flock -xn 8 2>/dev/null; then
+		log_diag "coalesce duplicate ifup restart iface=$INTERFACE dev=$DEVICE (hotplug restart already pending/running)"
+		exit 0
+	fi
+	log_diag "trigger async restart on ifup iface=$INTERFACE dev=$DEVICE (running=$mosdns_running port=$listen_port custom_local_dns=${custom_local_dns:-0})"
+	# Debounce rapid multi-interface up bursts; hold lock through restart so duplicate bursts coalesce
 	sleep 2
-	/etc/init.d/mosdns restart
-) >/dev/null 2>&1 &
+	/etc/init.d/mosdns restart 8>&- 9>&- 1000>&-
+) </dev/null >/dev/null 2>&1 &
 exit 0
