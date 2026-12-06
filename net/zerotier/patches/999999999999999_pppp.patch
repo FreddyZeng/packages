@@ -1751,11 +1751,7 @@ index 7664f7a..60f920a 100644
  		if (chunkSize < packet.size()) {
  			// Too big for one packet, fragment the rest
  			unsigned int fragStart = chunkSize;
-@@ -1160,11 +1174,11 @@ void Switch::_sendViaSpecificPath(void *tPtr,SharedPtr<Peer> peer,SharedPtr<Path
- 				++fragsRemaining;
- 			}
- 			const unsigned int totalFragments = fragsRemaining + 1;
- 
+@@ -1164,7 +1178,7 @@ void Switch::_sendViaSpecificPath(void *tPtr,SharedPtr<Peer> peer,SharedPtr<Path
  			for(unsigned int fno=1;fno<totalFragments;++fno) {
  				chunkSize = std::min(remaining,(unsigned int)(mtu - ZT_PROTO_MIN_FRAGMENT_LENGTH));
  				Packet::Fragment frag(packet,fragStart,chunkSize,fno,totalFragments);
@@ -2139,7 +2135,7 @@ index 594ff02..113c6d2 100644
  
  				// Run background task processor in core if it's time to do so
  				int64_t dl = _nextBackgroundTaskDeadline;
-@@ -1271,8 +1368,17 @@ public:
+@@ -1271,9 +1368,18 @@ public:
  				}
  
  				// Close TCP fallback tunnel if we have direct UDP
@@ -2160,6 +2156,7 @@ index 594ff02..113c6d2 100644
 +				}
  
  				// Sync multicast group memberships
+ 				if ((now - lastTapMulticastGroupCheck) >= ZT_TAP_CHECK_MULTICAST_INTERVAL) {
 @@ -2189,6 +2295,7 @@ public:
              json &settings = out["config"]["settings"];
              settings["allowTcpFallbackRelay"] = OSUtils::jsonBool(settings["allowTcpFallbackRelay"],_allowTcpFallbackRelay);
@@ -2337,7 +2334,8 @@ index 594ff02..113c6d2 100644
  		} else {
  			_phy.close(sock,true);
  		}
-@@ -3023,6 +3249,9 @@ public:
+@@ -3022,9 +3248,12 @@ public:
+ 	{
  		TcpConnection *tc = (TcpConnection *)*uptr;
  		if (tc) {
 -			if (tc == _tcpFallbackTunnel) {
@@ -2350,6 +2348,8 @@ index 594ff02..113c6d2 100644
 +				}
 +			}
  			{
+ 				Mutex::Lock _l(_tcpConnections_m);
+ 				_tcpConnections.erase(std::remove(_tcpConnections.begin(),_tcpConnections.end(),tc),_tcpConnections.end());
 @@ -3061,7 +3290,7 @@ public:
  
  						unsigned long plen = mlen; // payload length, modified if there's an IP header

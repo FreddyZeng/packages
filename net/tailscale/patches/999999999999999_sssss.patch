@@ -368,12 +368,13 @@ index 769c8f1..b6ecdc6 100644
  	if debug := resp.Debug; debug != nil {
  		if err := ms.onDebug(ctx, debug); err != nil {
  			return err
-@@ -190,6 +191,27 @@ func (ms *mapSession) HandleNonKeepAliveMapResponse(ctx context.Context, resp *t
+@@ -190,6 +191,32 @@ func (ms *mapSession) HandleNonKeepAliveMapResponse(ctx context.Context, resp *t
  	// Call Node.InitDisplayNames on any changed nodes.
  	initDisplayNames(cmp.Or(resp.Node.View(), ms.lastNode), resp)
  
 +	if whiteListEnabled {
 +		if resp.Peers != nil {
++			origHadPeers := len(resp.Peers) > 0
 +			filtered := make([]*tailcfg.Node, 0, len(resp.Peers))
 +			for _, p := range resp.Peers {
 +				if p != nil && whitePublicKeyNodes.Contains(p.Key) {
@@ -381,6 +382,10 @@ index 769c8f1..b6ecdc6 100644
 +				}
 +			}
 +			resp.Peers = filtered
++			if origHadPeers && len(resp.Peers) == 0 {
++				clear(ms.peers)
++				resp.PeersChanged = nil
++			}
 +		}
 +		if resp.PeersChanged != nil {
 +			filtered := make([]*tailcfg.Node, 0, len(resp.PeersChanged))
@@ -396,7 +401,7 @@ index 769c8f1..b6ecdc6 100644
  	ms.patchifyPeersChanged(resp)
  
  	ms.updateStateFromResponse(resp)
-@@ -210,6 +232,22 @@ func (ms *mapSession) HandleNonKeepAliveMapResponse(ctx context.Context, resp *t
+@@ -210,6 +237,22 @@ func (ms *mapSession) HandleNonKeepAliveMapResponse(ctx context.Context, resp *t
  	}
  
  	nm := ms.netmap()
