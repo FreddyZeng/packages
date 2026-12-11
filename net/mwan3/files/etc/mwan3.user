@@ -14,12 +14,77 @@ export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
 WATCHED_INTERFACES="wan wan2 wan3"
 LOCK_FILE="/var/lock/mwan3_user.lock"
 DIRTY_FILE="/var/run/mwan3_user_reload.dirty"
+HNAT_CONTROL="/sys/kernel/debug/hnat/invalidate_ipv4"
+EQOS_WAN_ROUTES="/var/run/eqos/wan-routes"
 
 interface_in_list() {
 	for i in $WATCHED_INTERFACES; do
 		[ "$INTERFACE" = "$i" ] && return 0
 	done
 	return 1
+}
+
+invalidate_hnat_lan_ipv4() {
+	local prefixes batch_file batch="" count=0 net
+	[ -w "$HNAT_CONTROL" ] || return 0
+	prefixes="$(
+		{
+			ip -o -4 addr show dev br-lan scope global 2>/dev/null |
+				awk '$3 == "inet" { print $4 }'
+			ip -4 route show proto kernel scope link 2>/dev/null |
+				awk '
+					{
+						cidr = $1
+						is_lan = 0
+						for (i = 2; i < NF; i++) {
+							if ($i == "dev" && $(i + 1) == "br-lan") {
+								is_lan = 1
+								break
+							}
+						}
+						if (is_lan) {
+							print cidr
+							next
+						}
+						if (cidr ~ /^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)/) {
+							print cidr
+						}
+					}
+				'
+		} | awk '
+			/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\/[0-9]+$/ {
+				split($0, p, "/")
+				len = p[2] + 0
+				if (len < 1 || len > 32) next
+				if (split(p[1], o, ".") != 4) next
+				ok = 1
+				for (i = 1; i <= 4; i++) {
+					if (o[i] + 0 < 0 || o[i] + 0 > 255) {
+						ok = 0
+						break
+					}
+				}
+				if (ok && !seen[$0]++) print $0
+			}
+		'
+	)"
+	[ -n "$prefixes" ] || return 0
+	batch_file="${DIRTY_FILE}.hnat.$$"
+	for net in $prefixes; do
+		batch="${batch:+$batch }$net"
+		count=$((count + 1))
+		if [ "$count" -ge 128 ]; then
+			printf 'all %s\n' "$batch" > "$batch_file" 2>/dev/null && \
+				dd if="$batch_file" of="$HNAT_CONTROL" bs=4096 2>/dev/null || true
+			batch=""
+			count=0
+		fi
+	done
+	if [ "$count" -gt 0 ]; then
+		printf 'all %s\n' "$batch" > "$batch_file" 2>/dev/null && \
+			dd if="$batch_file" of="$HNAT_CONTROL" bs=4096 2>/dev/null || true
+	fi
+	rm -f "$batch_file"
 }
 
 # Skip initial first-connect boot storm
@@ -55,17 +120,29 @@ case "$ACTION" in
 					[ -n "$ev" ] || ev="$INTERFACE ($ACTION)"
 					iter=$((iter + 1))
 					logger -t mwan3 "$ev: refreshing WAN-dependent services (pass $iter)"
-					for svc in mosdns shadowsocksr zerotier cloudflared; do
+					invalidate_hnat_lan_ipv4
+					for svc in mosdns shadowsocksr zerotier cloudflared eqos; do
 						[ -x "/etc/init.d/$svc" ] || continue
 						/etc/init.d/"$svc" enabled 2>/dev/null || continue
 						if [ "$svc" = "shadowsocksr" ]; then
 							[ -f /var/etc/ssrplus/stopped ] && continue
+							ssr_server="$(uci -q get shadowsocksr.@global[0].global_server)"
+							case "$ssr_server" in
+								""|nil) continue ;;
+							esac
 							/etc/init.d/"$svc" restart 9>&- 1000>&- >/dev/null 2>&1 || true
+						elif [ "$svc" = "eqos" ]; then
+							[ -s "$EQOS_WAN_ROUTES" ] || continue
+							/etc/init.d/"$svc" reload 9>&- 1000>&- >/dev/null 2>&1 || true
 						else
 							/etc/init.d/"$svc" reload 9>&- 1000>&- >/dev/null 2>&1 || true
 						fi
 					done
 				done
+				if [ "$iter" -ge 5 ] && [ -f "$DIRTY_FILE" ]; then
+					rm -f "$DIRTY_FILE"
+					logger -t mwan3 "WAN reload storm cap reached (5 passes); cleared pending dirty marker"
+				fi
 				flock -u 9 2>/dev/null || true
 				# Re-check after unlock to close the unlock-vs-dirty race window
 				if [ -f "$DIRTY_FILE" ] && [ "$iter" -lt 5 ] && flock -xn 9 2>/dev/null; then

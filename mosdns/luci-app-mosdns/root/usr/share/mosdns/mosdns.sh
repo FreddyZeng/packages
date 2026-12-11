@@ -50,6 +50,30 @@ clean_logfile() {
     true > "$path"
 }
 
+rotate_logfile() {
+    local path max_bytes="${1:-262144}" keep_lines="${2:-200}" log_size tmp_log
+    path="$(logfile_path)" || return 0
+    [ -n "$path" ] && [ ! -L "$path" ] && [ -f "$path" ] || return 0
+    case "$max_bytes" in
+        ''|*[!0-9]*) max_bytes=262144 ;;
+    esac
+    case "$keep_lines" in
+        ''|*[!0-9]*) keep_lines=200 ;;
+    esac
+    log_size=$(wc -c < "$path" 2>/dev/null | tr -d '[:space:]')
+    case "$log_size" in
+        ''|*[!0-9]*) log_size=0 ;;
+    esac
+    [ "$log_size" -gt "$max_bytes" ] || return 0
+    tmp_log=$(mktemp /tmp/mosdns_logrotate.XXXXXX 2>/dev/null) || tmp_log="/tmp/mosdns_logrotate.$$"
+    if tail -n "$keep_lines" "$path" > "$tmp_log" 2>/dev/null; then
+        cat "$tmp_log" > "$path" 2>/dev/null || : > "$path"
+    else
+        : > "$path"
+    fi
+    rm -f "$tmp_log"
+}
+
 get_github_proxy_prefix() {
     local gh_proxy
     gh_proxy=$(uci -q get mosdns.config.github_proxy)
@@ -495,6 +519,9 @@ case $script_action in
     ;;
     "cleanlog")
         clean_logfile
+    ;;
+    "logrotate")
+        rotate_logfile "$2" "$3"
     ;;
     "version")
         mosdns version

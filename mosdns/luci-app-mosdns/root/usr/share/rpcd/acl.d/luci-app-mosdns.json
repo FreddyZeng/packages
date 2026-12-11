@@ -2,8 +2,8 @@
 	"luci-app-mosdns": {
 		"description": "Grant UCI access for luci-app-mosdns",
 		"read": {
+			"cgi-io": [ "exec" ],
 			"file": {
-				"/etc/init.d/mosdns": [ "exec" ],
 				"/etc/mosdns/config_custom.yaml": [ "read" ],
 				"/etc/mosdns/rule/blocklist.txt": [ "read" ],
 				"/etc/mosdns/rule/cloudflare-cidr.txt": [ "read" ],
@@ -14,17 +14,19 @@
 				"/etc/mosdns/rule/redirect.txt": [ "read" ],
 				"/etc/mosdns/rule/streaming.txt": [ "read" ],
 				"/etc/mosdns/rule/whitelist.txt": [ "read" ],
-				"/usr/bin/mosdns": [ "exec" ],
-				"/usr/share/mosdns/mosdns.sh": [ "exec" ]
+				"/usr/bin/mosdns version": [ "exec" ],
+				"/usr/share/mosdns/mosdns.sh printlog": [ "exec" ],
+				"/usr/share/mosdns/mosdns.sh version": [ "exec" ]
 			},
 			"ubus": {
-				"file": [ "read" ],
+				"file": [ "exec", "read" ],
 				"service": [ "list" ]
 			},
 			"uci": [ "mosdns" ]
 		},
 		"write": {
 			"file": {
+				"/etc/init.d/mosdns restart": [ "exec" ],
 				"/etc/mosdns/config_custom.yaml": [ "write" ],
 				"/etc/mosdns/rule/blocklist.txt": [ "write" ],
 				"/etc/mosdns/rule/cloudflare-cidr.txt": [ "write" ],
@@ -34,10 +36,13 @@
 				"/etc/mosdns/rule/local-ptr.txt": [ "write" ],
 				"/etc/mosdns/rule/redirect.txt": [ "write" ],
 				"/etc/mosdns/rule/streaming.txt": [ "write" ],
-				"/etc/mosdns/rule/whitelist.txt": [ "write" ]
+				"/etc/mosdns/rule/whitelist.txt": [ "write" ],
+				"/usr/share/mosdns/mosdns.sh cleanlog": [ "exec" ],
+				"/usr/share/mosdns/mosdns.sh flush": [ "exec" ],
+				"/usr/share/mosdns/mosdns.sh geodata": [ "exec" ]
 			},
 			"ubus": {
-				"file": [ "write" ]
+				"file": [ "exec", "write" ]
 			},
 			"uci": [ "mosdns" ]
 		}

@@ -68,8 +68,15 @@ while getopts "i:s" arg; do
 			*[!A-Za-z0-9_.-]*) continue ;;
 		esac
 
-		# 获取 ZeroTier 网络 ID
-		network_id="$(zerotier-cli -j listnetworks | jsonfilter -qe "@[@.portDeviceName=\"$iface\"].nwid")"
+		# 获取 ZeroTier 网络 ID（等待 zerotier-one 完成接口注册）
+		attempts=0
+		network_id=""
+		while [ "$attempts" -lt 10 ]; do
+			network_id="$(zerotier-cli -j listnetworks 2>/dev/null | jsonfilter -qe "@[@.portDeviceName=\"$iface\"].nwid")"
+			[ -n "$network_id" ] && break
+			attempts=$((attempts + 1))
+			[ "$attempts" -lt 10 ] && sleep 1
+		done
 		[ -n "$network_id" ] || continue
 
 		# 查找 UCI 配置段名称

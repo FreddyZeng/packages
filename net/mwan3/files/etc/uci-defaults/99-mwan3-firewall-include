@@ -1,0 +1,12 @@
+#!/bin/sh
+
+uci -q batch <<-EOF >/dev/null
+	delete firewall.mwan3
+	set firewall.mwan3='include'
+	set firewall.mwan3.type='script'
+	set firewall.mwan3.path='/usr/libexec/mwan3-firewall-include'
+	set firewall.mwan3.reload='1'
+	commit firewall
+EOF
+
+exit 0

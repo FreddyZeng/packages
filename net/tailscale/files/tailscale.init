@@ -78,6 +78,7 @@ start_instance() {
 	if [ "$enabled" -eq 0 ]; then
 		return 0
 	fi
+	_TAILSCALE_STARTED=1
 
 	config_get_bool std_out "$cfg" 'log_stdout' 1
 	config_get_bool std_err "$cfg" 'log_stderr' 1
@@ -113,61 +114,12 @@ start_instance() {
 	start_helper_instance "$cfg"
 }
 
-start_service() {
-	local has_tailscale_section=0
-
-	config_load tailscale
-	_mark_tailscale_section() { has_tailscale_section=1; }
-	config_foreach _mark_tailscale_section 'tailscale'
-
-	if [ "$has_tailscale_section" -eq 1 ]; then
-		config_foreach start_instance 'tailscale' 0
-	else
-		# Legacy sysupgrade fallback for old 'config settings' UCI schema
-		config_foreach start_instance 'settings' 1
-	fi
-}
-
-reload_service() {
-	stop
-	start
-}
-
-service_stopped() {
-	local fw_mode=""
-	local MagicDNSSuffix=""
-	local idx opt val route index
+restore_exit_node_fw() {
+	local commit_fw="${1:-1}"
 	local had_exit_node_fw_state=0
 	local default_forward_set="" default_forward_prev=""
 	local lan_wan_enabled_set="" lan_wan_enabled_prev=""
-	local fw_k="" fw_v=""
-
-	config_load tailscale
-	config_get fw_mode 'settings' 'fw_mode' 'iptables'
-
-	# Clean up MagicDNS entries only when suffix is non-empty (per-section, per-item)
-	[ -f "$MAGICDNS_FILE" ] && MagicDNSSuffix="$(cat "$MAGICDNS_FILE" 2>/dev/null)"
-	if [ -n "$MagicDNSSuffix" ]; then
-		for idx in $(uci -q show dhcp | sed -n 's/^dhcp\.@dnsmasq\[\([0-9][0-9]*\)\]=dnsmasq$/\1/p'); do
-			for opt in server address; do
-				for val in $(uci -q get "dhcp.@dnsmasq[$idx].$opt"); do
-					case "$val" in
-						*"/${MagicDNSSuffix}/"*)
-							uci -q del_list "dhcp.@dnsmasq[$idx].$opt=$val"
-							;;
-					esac
-				done
-			done
-		done
-		rm -f "$MAGICDNS_FILE"
-	fi
-
-	# Clean up helper-created network & firewall UCI entries if present
-	uci -q delete network.tailscale
-	uci -q delete network.ts_lan
-	for route in $(uci show network 2>/dev/null | grep 'network.ts_subnet[0-9]\+=route' | grep -o 'network.ts_subnet[0-9]\+'); do
-		uci -q delete "$route"
-	done
+	local fw_k="" fw_v="" index=""
 
 	if [ -f "$EXIT_NODE_FW_STATE" ]; then
 		had_exit_node_fw_state=1
@@ -199,14 +151,9 @@ service_stopped() {
 			fi
 		fi
 	fi
-	uci -q delete firewall.tszone
-	uci -q delete firewall.ts_ac_lan
-	uci -q delete firewall.ts_ac_wan
-	uci -q delete firewall.lan_ac_ts
-	uci -q delete firewall.wan_ac_ts
 
-	[ -n "$(uci changes dhcp 2>/dev/null)" ] && uci commit dhcp && /etc/init.d/dnsmasq reload 1000>&- >/dev/null 2>&1
-	[ -n "$(uci changes network 2>/dev/null)" ] && uci commit network && /etc/init.d/network reload 1000>&- >/dev/null 2>&1
+	[ "$commit_fw" -eq 1 ] || return 0
+
 	if [ -n "$(uci changes firewall 2>/dev/null)" ]; then
 		if uci commit firewall; then
 			[ "$had_exit_node_fw_state" -eq 1 ] && rm -f "$EXIT_NODE_FW_STATE"
@@ -215,6 +162,89 @@ service_stopped() {
 	elif [ "$had_exit_node_fw_state" -eq 1 ]; then
 		rm -f "$EXIT_NODE_FW_STATE"
 	fi
+}
+
+start_service() {
+	local has_tailscale_section=0
+	_TAILSCALE_STARTED=0
+
+	config_load tailscale
+	_mark_tailscale_section() { has_tailscale_section=1; }
+	config_foreach _mark_tailscale_section 'tailscale'
+
+	if [ "$has_tailscale_section" -eq 1 ]; then
+		config_foreach start_instance 'tailscale' 0
+	else
+		# Legacy sysupgrade fallback for old 'config settings' UCI schema
+		config_foreach start_instance 'settings' 1
+	fi
+
+	if [ "$_TAILSCALE_STARTED" -eq 0 ] && [ -f "$EXIT_NODE_FW_STATE" ]; then
+		restore_exit_node_fw
+	fi
+}
+
+reload_service() {
+	stop
+	start
+}
+
+service_stopped() {
+	local has_tailscale_section=0
+	local fw_mode=""
+	local MagicDNSSuffix=""
+	local idx opt val route
+
+	config_load tailscale
+	_mark_tailscale_section() { has_tailscale_section=1; }
+	_get_fw_mode() {
+		local cfg="$1"
+		local mode=""
+		[ -n "$fw_mode" ] && return 0
+		config_get mode "$cfg" 'fw_mode'
+		[ -n "$mode" ] && fw_mode="$mode"
+	}
+	config_foreach _mark_tailscale_section 'tailscale'
+	if [ "$has_tailscale_section" -eq 1 ]; then
+		config_foreach _get_fw_mode 'tailscale'
+	else
+		config_foreach _get_fw_mode 'settings'
+	fi
+	[ -n "$fw_mode" ] || fw_mode='iptables'
+
+	# Clean up MagicDNS entries only when suffix is non-empty (per-section, per-item)
+	[ -f "$MAGICDNS_FILE" ] && MagicDNSSuffix="$(cat "$MAGICDNS_FILE" 2>/dev/null)"
+	if [ -n "$MagicDNSSuffix" ]; then
+		for idx in $(uci -q show dhcp | sed -n 's/^dhcp\.@dnsmasq\[\([0-9][0-9]*\)\]=dnsmasq$/\1/p'); do
+			for opt in server address; do
+				for val in $(uci -q get "dhcp.@dnsmasq[$idx].$opt"); do
+					case "$val" in
+						*"/${MagicDNSSuffix}/"*)
+							uci -q del_list "dhcp.@dnsmasq[$idx].$opt=$val"
+							;;
+					esac
+				done
+			done
+		done
+		rm -f "$MAGICDNS_FILE"
+	fi
+
+	# Clean up helper-created network & firewall UCI entries if present
+	uci -q delete network.tailscale
+	uci -q delete network.ts_lan
+	for route in $(uci show network 2>/dev/null | grep 'network.ts_subnet[0-9]\+=route' | grep -o 'network.ts_subnet[0-9]\+'); do
+		uci -q delete "$route"
+	done
+
+	uci -q delete firewall.tszone
+	uci -q delete firewall.ts_ac_lan
+	uci -q delete firewall.ts_ac_wan
+	uci -q delete firewall.lan_ac_ts
+	uci -q delete firewall.wan_ac_ts
+
+	[ -n "$(uci changes dhcp 2>/dev/null)" ] && uci commit dhcp && /etc/init.d/dnsmasq reload 1000>&- >/dev/null 2>&1
+	[ -n "$(uci changes network 2>/dev/null)" ] && uci commit network && /etc/init.d/network reload 1000>&- >/dev/null 2>&1
+	restore_exit_node_fw
 
 	# Run cleanup AFTER procd_kill completes with matching firewall mode
 	TS_DEBUG_FIREWALL_MODE="$fw_mode" "$PROGD" --cleanup >/dev/null 2>&1 || true
