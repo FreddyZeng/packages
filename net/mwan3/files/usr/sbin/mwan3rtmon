@@ -31,7 +31,7 @@ mwan3_add_all_routes()
 		config_get family "$1" family ipv4
 		config_get initial_state "$1" initial_state "online"
 		[ "$family" != "$ipv" ] && return
-		if $IPT -S "mwan3_iface_in_$1" &> /dev/null; then
+		if [ -f "$MWAN3_STATUS_DIR/active.$ipv.$tid" ] && $IPT -S "mwan3_iface_in_$1" &> /dev/null; then
 			active_tbls="$active_tbls${tid} "
 		fi
 	}
@@ -40,7 +40,7 @@ mwan3_add_all_routes()
 	{
 		let tid++
 		[ -n "${active_tbls##* $tid *}" ] && return
-		error=$($IP route add table $tid $route_line 2>&1) ||
+		error=$($IP route add table $tid $route_line proto "$MWAN3_PROTO" 2>&1) ||
 			LOG warn "failed to add $route_line to table $tid - error: $error"
 	}
 
@@ -60,22 +60,52 @@ mwan3_add_all_routes()
 	mwan3_get_routes | while read -r route_line; do
 		mwan3_route_line_dev "tid" "$route_line" "$ipv"
 		if [ -n "$tid" ] && [ -z "${active_tbls##* $tid *}" ]; then
-			$IP route add table $tid $route_line
+			$IP route add table $tid $route_line proto "$MWAN3_PROTO"
 		elif [ -n "${route_line##default*}" ] && [ -n "${route_line##fe80::/64*}" ]; then
 			config_foreach add_route interface
 		fi
 	done
 }
 
+# replace does not filter the old route by protocol. Use exclusive add;
+# on collision retire only a matching owned key, then restore it on failure.
+mwan3_sync_route()
+{
+	local id="$1" line="$2" owned="$3" old
+	[ -n "${owned##*$line$'\n'*}" ] || return 0
+	$IP route add table "$id" $line proto "$MWAN3_PROTO" 2>/dev/null && return 0
+	old=$(printf '%s\n' "$owned" | awk -v target="$line" '
+		function key(route, fields, n, i, k) {
+			n=split(route, fields, " ")
+			k=fields[1]
+			for (i=2; i<n; i++)
+				if (fields[i]=="metric" || fields[i]=="from" || fields[i]=="tos")
+					k=k " " fields[i] " " fields[i+1]
+			return k
+		}
+		NF && key($0)==key(target) { matchline=$0; count++ }
+		END { if (count==1) print matchline }')
+	if [ -z "$old" ]; then
+		LOG warn "route add failed; no unique owned key table=$id"
+		return 1
+	fi
+	$IP route del table "$id" $old proto "$MWAN3_PROTO" || return 1
+	$IP route add table "$id" $line proto "$MWAN3_PROTO" && return 0
+	LOG err "route update failed table=$id; restoring previous route"
+	$IP route add table "$id" $old proto "$MWAN3_PROTO" ||
+		LOG err "route rollback failed table=$id; retry on next update"
+	return 1
+}
+
 mwan3_rtmon_route_handle()
 {
-	local action route_line family tbl device line tid
+	local action route_line family tbl route_family tid
 
 	route_line=${1##"Deleted "}
 	route_family=$2
 
 	if [ "$route_line" = "$1" ]; then
-		action="replace"
+		action="add"
 		$IPS -! add mwan3_connected_${route_family##ip} ${route_line%% *}
 	else
 		action="del"
@@ -97,26 +127,16 @@ mwan3_rtmon_route_handle()
 	route_line=$(echo "$route_line" | sed -ne "$MWAN3_ROUTE_LINE_EXP")
 
 	handle_route() {
-		local error
-		local iface=$1
-		tbl=$($IP route list table $tid 2>/dev/null)$'\n'
-
-		if [ -n "$iface" ] && [ "$(mwan3_get_mwan3track_status $iface)" != "active" ]; then
-			LOG debug "interface $iface is disabled - skipping '$route_line'";
+		[ -f "$MWAN3_STATUS_DIR/active.$route_family.$tid" ] || return 0
+		tbl=$($IP route list table "$tid" proto "$MWAN3_PROTO" 2>/dev/null | sed -ne "$MWAN3_ROUTE_LINE_EXP")$'\n'
+		if [ "$action" = del ]; then
+			[ -z "${tbl##*$route_line$'\n'*}" ] || return 0
+			$IP route del table "$tid" $route_line proto "$MWAN3_PROTO" ||
+				LOG warn "route removal failed family=$route_family table=$tid"
 			return
 		fi
+		mwan3_sync_route "$tid" "$route_line" "$tbl"
 
-		# check that action needs to be performed. May not need to take action if we
-		# got a delete event, but table was already flushed
-		if [ $action = "del" ] && [ -n "${tbl##*$route_line$'\n'*}" ]; then
-			LOG debug "skipping already deleted route table $tid - skipping '$route_line'"
-			return
-		fi
-
-		network_get_device device "$iface"
-		LOG debug "adjusting route $device: '$IP route $action table $tid $route_line'"
-		error=$($IP route "$action" table $tid $route_line 2>&1)||
-			LOG warn "failed: '$IP route $action table $tid $route_line' - error: $error"
 	}
 	handle_route_cb(){
 		local iface=$1
@@ -136,11 +156,29 @@ mwan3_rtmon_route_handle()
 	fi
 }
 
+# Hold the same lock as rc.common only for a bounded mutation, never while
+# waiting for a route notification. Late workers cannot write into a new run.
+mwan3_rtmon_dispatch()
+{
+	flock -x 8 || return 1
+	[ -n "$MWAN3_GENERATION" ] &&
+		[ "$MWAN3_GENERATION" = "$(cat "$MWAN3_STATUS_DIR/generation" 2>/dev/null)" ] || {
+		logger -t mwan3 -p daemon.debug "rtmon stale generation family=$2"
+		return 1
+	}
+	case "$1" in
+		init) mwan3_init ;;
+		dump) mwan3_set_connected_${2}; mwan3_add_all_routes "$2" ;;
+		*) mwan3_rtmon_route_handle "$1" "$2" ;;
+	esac
+	return 0
+} 8>/var/lock/procd_mwan3.lock
+
 main()
 {
 	local IP family
 
-	mwan3_init
+	mwan3_rtmon_dispatch init "$1" || exit 1
 
 	family=$1
 	[ -z $family ] && family=ipv4
@@ -156,18 +194,15 @@ main()
 	sh -c "echo \$\$; exec $IP monitor route" | {
 		read -r monitor_pid
 		trap_with_arg func_trap "$monitor_pid" SIGINT SIGTERM SIGKILL
-		KILL -SIGSTOP $$
+		mwan3_rtmon_dispatch dump "$family" || { kill "$monitor_pid" 2>/dev/null; exit 1; }
 		while IFS='' read -r line; do
 			[ -z "${line##*table*}" ] && continue
 			LOG debug "handling route update $family '$line'"
-			mwan3_rtmon_route_handle "$line" "$family"
+			mwan3_rtmon_dispatch "$line" "$family" || { kill "$monitor_pid" 2>/dev/null; break; }
 		done
 	} &
 	child=$!
 	trap_with_arg func_trap "$child" SIGINT SIGTERM SIGKILL
-	mwan3_set_connected_${family}
-	mwan3_add_all_routes ${family}
-	kill -SIGCONT $child
 	wait $child
 }
 main "$@"

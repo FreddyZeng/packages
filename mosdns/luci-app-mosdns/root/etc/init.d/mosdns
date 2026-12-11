@@ -30,6 +30,7 @@ DUMP_FILE=/etc/mosdns/cache.dump
 DUMP_FILE_DEFAULT=/usr/share/mosdns/cache.dump
 MOSDNS_SCRIPT=/usr/share/mosdns/mosdns.sh
 MOSDNS_LOCK=/var/lock/mosdns_init.lock
+MOSDNS_REDIRECT=/var/run/mosdns.redirect
 BOOT_DIAG_LOG=/var/log/boot_net_diag.log
 
 mosdns_diag_log() {
@@ -721,56 +722,67 @@ service_triggers() {
 	procd_add_reload_trigger "mosdns"
 }
 
-restore_setting() {
-	rm -f /etc/mosdns/redirect.lock
-	uci -q del dhcp.@dnsmasq[0].server
-	uci set dhcp.@dnsmasq[0].rebind_protection='1'
-	uci set dhcp.@dnsmasq[0].noresolv='0'
-	uci -q del dhcp.@dnsmasq[0].cachesize
-	uci commit dhcp
-	mosdns_diag_log "restore_setting: restored dnsmasq upstream settings"
-}
-
-redirect_setting() {
-	local target_port target_server cur_server cur_noresolv cur_rebind cur_cachesize changed=0
-	if [ "${CONF}" = "/var/etc/mosdns.json" ]; then
-		target_port="${listen_port:-5335}"
+# Only publish a ready listener. dnsmasq overlays its own in-memory copy
+# of the first instance; never commit or revert another writer's DHCP edits.
+mosdns_publish() {
+	if [ -z "$1" ]; then
+		rm -f "$MOSDNS_REDIRECT"
 	else
-		[ -r "$CONF" ] && target_port="$(awk -F'[:\"'\'' \t]+' '/^[[:space:]]+listen:/{sub(/#.*/,"");for(i=NF;i>=2;i--){if($i~/^[0-9]+$/ && $i>0){print $i;exit}}}' "$CONF")"
-		[ -n "$target_port" ] || target_port="${listen_port:-5335}"
+		printf '%s\n' "$1" > "$MOSDNS_REDIRECT.$$" &&
+			mv -f "$MOSDNS_REDIRECT.$$" "$MOSDNS_REDIRECT"
 	fi
-	target_server="127.0.0.1#$target_port"
-	cur_server="$(uci -q get dhcp.@dnsmasq[0].server)"
-	cur_noresolv="$(uci -q get dhcp.@dnsmasq[0].noresolv)"
-	cur_rebind="$(uci -q get dhcp.@dnsmasq[0].rebind_protection)"
-	cur_cachesize="$(uci -q get dhcp.@dnsmasq[0].cachesize)"
-
-	if [ "$cur_server" != "$target_server" ] || [ "$cur_noresolv" != "1" ] || \
-	   [ "$cur_rebind" != "0" ] || [ "$cur_cachesize" != "0" ]; then
-		uci -q del dhcp.@dnsmasq[0].server
-		uci add_list dhcp.@dnsmasq[0].server="$target_server"
-		uci set dhcp.@dnsmasq[0].rebind_protection='0'
-		uci set dhcp.@dnsmasq[0].noresolv="1"
-		uci set dhcp.@dnsmasq[0].cachesize='0'
-		uci commit dhcp
-		changed=1
-		mosdns_diag_log "redirect_setting: updated dnsmasq server=$target_server (prev=$cur_server)"
-	else
-		mosdns_diag_log "redirect_setting: dnsmasq already points to $target_server, skip uci commit"
-	fi
-	[ -f /etc/mosdns/redirect.lock ] || touch /etc/mosdns/redirect.lock
-	return $changed
 }
 
 reload_dnsmasq() {
-	/etc/init.d/dnsmasq reload 9>&- 1000>&-
+	MOSDNS_SYNC=1 /etc/init.d/dnsmasq reload 9>&- 1000>&-
+}
+
+mosdns_redirect() {
+	local port="$1" old="" pending="$MOSDNS_REDIRECT.pending"
+	case "$port" in
+		'') ;;
+		*[!0-9]*) return 1 ;;
+		*) [ "$port" -gt 0 ] && [ "$port" -le 65535 ] || return 1 ;;
+	esac
+	if [ -f "$MOSDNS_REDIRECT" ]; then
+		read -r old < "$MOSDNS_REDIRECT" || return 1
+	elif [ -z "$port" ] && [ ! -e "$pending" ]; then
+		return 0
+	fi
+	: > "$pending" || return 1
+	mosdns_publish "$port" || { mosdns_diag_log "redirect: publish failed"; return 1; }
+	if reload_dnsmasq; then
+		mosdns_diag_log "redirect: applied port=${port:-off}"
+		rm -f "$pending"
+		return $?
+	fi
+	mosdns_diag_log "ERROR: redirect reload failed port=${port:-off}; retry pending"
+	# During stop there must never be a pointer back to a dead listener.
+	# Restore an old port only if it is still serving.
+	if [ -n "$port" ]; then
+		if [ -n "$old" ] && ! is_mosdns_ready "$old"; then old=""; fi
+		mosdns_publish "$old" || { mosdns_diag_log "ERROR: redirect rollback publish failed"; return 1; }
+	fi
+	if ! reload_dnsmasq; then
+		mosdns_diag_log "ERROR: redirect rollback reload failed; retry pending"
+	elif [ -z "$port" ]; then
+		mosdns_diag_log "redirect: disable recovered on retry"
+		rm -f "$pending"
+		return $?
+	fi
+	return 1
+}
+
+restart() {
+	trap '' TERM
+	stop || { trap - TERM; return 1; }
+	trap - TERM
+	start
 }
 
 reload_service() {
 	mosdns_diag_log "reload_service invoked"
-	stop
-	sleep 1
-	start
+	restart
 }
 
 sync_cron_file() {
@@ -843,8 +855,10 @@ get_listen_port() {
 is_mosdns_ready() {
 	local port="$1"
 	pidof mosdns >/dev/null 2>&1 || return 1
-	netstat -lunp 2>/dev/null | awk -v port="$port" '
-		$1 ~ /^udp/ && $4 ~ (":" port "$") && $NF ~ /^[0-9]+\/mosdns$/ { found=1 }
+	netstat -lunp 2>/dev/null | awk -v port="$port" -v redirect="$redirect" '
+		$1 ~ /^udp/ && $4 ~ (":" port "$") && $NF ~ /^[0-9]+\/mosdns$/ {
+			if (redirect != 1 || $4 ~ /^(127\.0\.0\.1|0\.0\.0\.0|::|\[::\]|\*):/) found=1
+		}
 		END { exit !found }
 	'
 }
@@ -855,14 +869,23 @@ v2dat_dump() {
 
 start_service() {
 	_MOSDNS_INSTANCE_STARTED=0
-	mosdns_lock || return 1
-	config_load "mosdns"
+	_MOSDNS_START_RC=1
+	mosdns_lock || exit 1
+	config_load "mosdns" || { mosdns_unlock; exit 1; }
 	config_foreach get_config "mosdns"
+	# rc.common submits the service set even if start_service returns failure.
+	# A direct start can remove or replace an existing listener just like stop.
+	mosdns_redirect "" || {
+		mosdns_diag_log "ERROR: start deferred until dnsmasq releases previous redirect"
+		mosdns_unlock
+		exit 1
+	}
 	if [ "${enabled:-0}" -ne 1 ]; then
 		mosdns_diag_log "start_service: mosdns disabled (enabled=${enabled:-0})"
 		delcron
+		_MOSDNS_START_RC=0
 		mosdns_unlock
-		return 1
+		return 0
 	fi
 	setcron
 	local mosdns_log
@@ -897,7 +920,7 @@ start_service() {
 			echo "[INIT-B001-①] ❌ Error - GeoIP/GeoSite data missing or empty. Aborting start to prevent respawn loop." >> "$mosdns_log"
 			mosdns_diag_log "ERROR: geoip_cn.txt or geosite_cn.txt missing/empty; aborting mosdns start"
 			mosdns_unlock
-			return 1
+			exit 1
 		fi
 	fi
 
@@ -912,15 +935,6 @@ start_service() {
 	procd_set_param respawn 3600 5 10
 	procd_close_instance mosdns
 	_MOSDNS_INSTANCE_STARTED=1
-	if [ "${redirect:-0}" -ne 1 ] && [ -f "/etc/mosdns/redirect.lock" ]; then
-		restore_setting
-		reload_dnsmasq
-	elif [ "${redirect:-0}" -eq 1 ]; then
-		redirect_setting
-		if [ $? -eq 1 ] || ! pidof dnsmasq >/dev/null 2>&1; then
-			reload_dnsmasq
-		fi
-	fi
 	mosdns_diag_log "start_service: procd instance registered (port=$listen_port)"
 	# Update Adlist
 	update_list=0
@@ -945,11 +959,22 @@ start_service() {
 }
 
 service_started() {
-	[ "${_MOSDNS_INSTANCE_STARTED:-0}" -eq 1 ] || return 0
+	if [ "${PROCD_LAST_UBUS_RC:-0}" != 0 ]; then
+		mosdns_diag_log "ERROR: procd start failed rc=$PROCD_LAST_UBUS_RC"
+		return 1
+	fi
+	if [ "${_MOSDNS_INSTANCE_STARTED:-0}" -ne 1 ]; then
+		return "${_MOSDNS_START_RC:-1}"
+	fi
 	local port tries=0
 	port="$(get_listen_port)"
 	while [ "$tries" -lt 10 ]; do
 		if is_mosdns_ready "$port"; then
+			if [ "${redirect:-0}" -eq 1 ]; then
+				mosdns_redirect "$port" || return 1
+			else
+				mosdns_redirect "" || return 1
+			fi
 			mkdir -p /var/run 2>/dev/null
 			touch /var/run/mosdns.started 2>/dev/null || true
 			mosdns_diag_log "service_started: mosdns ready on :$port"
@@ -959,17 +984,22 @@ service_started() {
 		tries=$((tries + 1))
 	done
 	mosdns_diag_log "WARN: service_started: mosdns not yet ready on :$port after 10s"
+	mosdns_redirect ""
+	return 1
 }
 
 stop_service() {
-	mosdns_lock || true
+	# rc.common calls procd_kill even after a failed stop_service return.
+	# Abort the init command before kill if dnsmasq still needs this listener.
+	mosdns_lock || exit 1
 	config_load "mosdns"
 	config_foreach get_config "mosdns"
 	mosdns_diag_log "stop_service: enabled=${enabled:-0}"
-	if [ "${enabled:-0}" -eq 0 ] && [ -f "/etc/mosdns/redirect.lock" ]; then
-		restore_setting
-		reload_dnsmasq
-	fi
+	mosdns_redirect "" || {
+		mosdns_diag_log "ERROR: stop deferred until dnsmasq releases redirect"
+		mosdns_unlock
+		exit 1
+	}
 	if [ "${enabled:-0}" -eq 0 ]; then
 		delcron
 	fi

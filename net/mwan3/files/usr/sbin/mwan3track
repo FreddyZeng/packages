@@ -112,7 +112,7 @@ disconnected() {
 	score=0
 	[ "$1" = 1 ] && return
 	LOG notice "Interface $INTERFACE ($DEVICE) is offline"
-	env -i ACTION="disconnected" INTERFACE="$INTERFACE" DEVICE="$DEVICE" /sbin/hotplug-call iface
+	env -i MWAN3_GENERATION="$MWAN3_GENERATION" ACTION="disconnected" INTERFACE="$INTERFACE" DEVICE="$DEVICE" /sbin/hotplug-call iface
 }
 
 connected() {
@@ -125,7 +125,7 @@ connected() {
 	turn=0
 	loss=0
 	LOG notice "Interface $INTERFACE ($DEVICE) is online"
-	env -i FIRSTCONNECT=$1 ACTION="connected" INTERFACE="$INTERFACE" DEVICE="$DEVICE" /sbin/hotplug-call iface
+	env -i MWAN3_GENERATION="$MWAN3_GENERATION" FIRSTCONNECT=$1 ACTION="connected" INTERFACE="$INTERFACE" DEVICE="$DEVICE" /sbin/hotplug-call iface
 }
 
 disconnecting() {
@@ -133,7 +133,7 @@ disconnecting() {
 		STATUS="disconnecting"
 		echo "disconnecting" > $MWAN3TRACK_STATUS_DIR/$INTERFACE/STATUS
 		LOG notice "Interface $INTERFACE ($DEVICE) is disconnecting"
-		env -i ACTION="disconnecting" INTERFACE="$INTERFACE" DEVICE="$DEVICE" /sbin/hotplug-call iface
+		env -i MWAN3_GENERATION="$MWAN3_GENERATION" ACTION="disconnecting" INTERFACE="$INTERFACE" DEVICE="$DEVICE" /sbin/hotplug-call iface
 	fi
 }
 
@@ -142,7 +142,7 @@ connecting() {
 		STATUS="connecting"
 		echo "connecting" > $MWAN3TRACK_STATUS_DIR/$INTERFACE/STATUS
 		LOG notice "Interface $INTERFACE ($DEVICE) is connecting"
-		env -i ACTION="connecting" INTERFACE="$INTERFACE" DEVICE="$DEVICE" /sbin/hotplug-call iface
+		env -i MWAN3_GENERATION="$MWAN3_GENERATION" ACTION="connecting" INTERFACE="$INTERFACE" DEVICE="$DEVICE" /sbin/hotplug-call iface
 	fi
 }
 
@@ -189,6 +189,17 @@ update_status() {
 	echo "$4" > $MWAN3TRACK_STATUS_DIR/$INTERFACE/LOSS_${track_ip}
 }
 
+# Pin the directory inode while under the service lock. A process from an
+# earlier start can never resolve a relative write into a recreated directory.
+tracker_init() {
+	flock -x 8 || return 1
+	[ -n "$MWAN3_GENERATION" ] &&
+		[ "$MWAN3_GENERATION" = "$(cat "$MWAN3_STATUS_DIR/generation" 2>/dev/null)" ] || return 1
+	mwan3_init
+	mkdir -p "$MWAN3TRACK_STATUS_DIR/$INTERFACE" && cd "$MWAN3TRACK_STATUS_DIR" || return 1
+	MWAN3TRACK_STATUS_DIR=.
+} 8>/var/lock/procd_mwan3.lock
+
 main() {
 	local reliability count timeout interval failure_interval
 	local recovery_interval down up size
@@ -200,11 +211,8 @@ main() {
 	INTERFACE=$1
 	STATUS=""
 	STARTED=0
+	tracker_init || exit 1
 	TRACK_OUTPUT=$MWAN3TRACK_STATUS_DIR/$INTERFACE/TRACK_OUTPUT
-
-	mwan3_init
-
-	mkdir -p $MWAN3TRACK_STATUS_DIR/$INTERFACE
 
 	trap clean_up TERM
 	trap if_down USR1
@@ -394,7 +402,7 @@ main() {
 		fi
 
 		let turn++
-		mkdir -p "$MWAN3TRACK_STATUS_DIR/${1}"
+		[ -d "$MWAN3TRACK_STATUS_DIR/$INTERFACE" ] || exit 0
 		echo "${lost}" > $MWAN3TRACK_STATUS_DIR/$INTERFACE/LOST
 		echo "${score}" > $MWAN3TRACK_STATUS_DIR/$INTERFACE/SCORE
 		echo "${turn}" > $MWAN3TRACK_STATUS_DIR/$INTERFACE/TURN

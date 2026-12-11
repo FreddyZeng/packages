@@ -1,17 +1,23 @@
 #!/bin/sh
 
+[ "$MWAN3_SHUTDOWN" = 1 ] && {
+	logger -t mwan3 -p daemon.debug "skip shutdown notification interface=$INTERFACE"
+	exit 0
+}
+
 [ -f "/etc/mwan3.user" ] && {
 	. /lib/functions.sh
 	. /lib/mwan3/mwan3.sh
 	initscript=/etc/init.d/mwan3
 	. /lib/functions/procd.sh
 
-	[ "$MWAN3_SHUTDOWN" != 1 ] && procd_lock
+	procd_lock
 
-	[ "$MWAN3_SHUTDOWN" != 1 ] && ! /etc/init.d/mwan3 running && {
+	! /etc/init.d/mwan3 running && {
 		exit 0
 	}
 
+	[ -z "$MWAN3_GENERATION" ] || [ "$MWAN3_GENERATION" = "$(cat /var/run/mwan3/generation 2>/dev/null)" ] || exit 0
 	config_load mwan3
 
 	config_get_bool enabled "$INTERFACE" enabled 0

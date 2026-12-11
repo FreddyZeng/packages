@@ -6,13 +6,9 @@ MWAN3_STATUS_DIR="/var/run/mwan3"
 MWAN3_INIT="/etc/init.d/mwan3"
 LOCK_FILE="/var/lock/mwan3_fw_include.lock"
 
+generation="$(cat "$MWAN3_STATUS_DIR/generation" 2>/dev/null)" || exit 0
 is_mwan3_running() {
-	[ -d "$MWAN3_STATUS_DIR" ] && return 0
-	if command -v pgrep >/dev/null 2>&1; then
-		pgrep -f '/usr/sbin/mwan3track' >/dev/null 2>&1 && return 0
-		pgrep -f '/usr/sbin/mwan3rtmon' >/dev/null 2>&1 && return 0
-	fi
-	return 1
+	[ -n "$generation" ] && [ "$generation" = "$(cat "$MWAN3_STATUS_DIR/generation" 2>/dev/null)" ]
 }
 
 [ -x "$MWAN3_INIT" ] || exit 0
@@ -33,7 +29,7 @@ iptables -w 10 -t mangle -S mwan3_hook >/dev/null 2>&1 && exit 0
 		iptables -w 10 -t mangle -S mwan3_hook >/dev/null 2>&1 && exit 0
 		attempt=$((attempt + 1))
 		logger -t mwan3 "mwan3_hook missing after firewall restart; restarting mwan3 (attempt $attempt)"
-		"$MWAN3_INIT" restart 9>&- 1000>&- >/dev/null 2>&1 || true
+		MWAN3_EXPECTED_GENERATION="$generation" "$MWAN3_INIT" restart 9>&- 1000>&- >/dev/null 2>&1 || true
 	done
 ) </dev/null >/dev/null 2>&1 1000>&- &
 

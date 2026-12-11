@@ -145,7 +145,7 @@ mwan3_set_custom_ipset()
 	mwan3_push_update -! create mwan3_connected list:set
 	mwan3_push_update -! add mwan3_connected mwan3_custom_v4
 	mwan3_push_update -! add mwan3_connected mwan3_custom_v6
-	error=$(echo "$update" | $IPS restore 2>&1) || LOG error "set_custom_ipset: $error"
+	error=$(echo "$update" | $IPS restore 2>&1) || { LOG err "set_custom_ipset: $error"; return 1; }
 }
 
 
@@ -223,25 +223,66 @@ mwan3_set_connected_ipset()
 		mwan3_push_update -! add mwan3_connected mwan3_dynamic_v6
 	fi
 
-	error=$(echo "$update" | $IPS restore 2>&1) || LOG error "set_connected_ipset: $error"
+	error=$(echo "$update" | $IPS restore 2>&1) || { LOG err "set_connected_ipset: $error"; return 1; }
 }
 
 mwan3_set_general_rules()
 {
-	local IP
-
+	local IP rules pref mark action
 	for IP in "$IP4" "$IP6"; do
-		[ "$IP" = "$IP6" ] && [ $NO_IPV6 -ne 0 ] && continue
-		RULE_NO=$((MM_BLACKHOLE+2000))
-		if [ -z "$($IP rule list | awk -v var="$RULE_NO:" '$1 == var')" ]; then
-			$IP rule add pref $RULE_NO fwmark $MMX_BLACKHOLE/$MMX_MASK blackhole
-		fi
-
-		RULE_NO=$((MM_UNREACHABLE+2000))
-		if [ -z "$($IP rule list | awk -v var="$RULE_NO:" '$1 == var')" ]; then
-			$IP rule add pref $RULE_NO fwmark $MMX_UNREACHABLE/$MMX_MASK unreachable
-		fi
+		[ "$IP" = "$IP6" ] && [ "$NO_IPV6" -ne 0 ] && continue
+		rules=$($IP rule list) || return 1
+		for action in blackhole unreachable; do
+			case "$action" in
+				blackhole) pref=$((MM_BLACKHOLE+2000)); mark=$MMX_BLACKHOLE ;;
+				unreachable) pref=$((MM_UNREACHABLE+2000)); mark=$MMX_UNREACHABLE ;;
+			esac
+			echo "$rules" | awk -v p="$pref:" -v proto="$MWAN3_PROTO" '
+				$1 == p && $(NF-1) == "proto" && $NF == proto { found=1 }
+				END { exit !found }' && continue
+			$IP rule add pref "$pref" fwmark "$mark/$MMX_MASK" "$action" protocol "$MWAN3_PROTO" || return 1
+		done
 	done
+	return 0
+}
+
+mwan3_clean_rules()
+{
+	local pref failed=0
+	for pref in "$@"; do
+		$IP rule flush pref "$pref" protocol "$MWAN3_PROTO" || {
+			LOG err "rule cleanup failed family=$IP pref=$pref proto=$MWAN3_PROTO"
+			failed=1
+		}
+	done
+	return "$failed"
+}
+
+mwan3_clean_table()
+{
+	local routes
+	$IP route flush table "$1" proto "$MWAN3_PROTO" 2>/dev/null && return 0
+	# A completely empty table may already have disappeared from the kernel.
+	routes=$($IP -N route list table all proto "$MWAN3_PROTO") || return 1
+	echo "$routes" | awk -v id="$1" '
+		{ for (i=1; i<NF; i++) if ($i=="table" && $(i+1)==id) found=1 }
+		END { exit found+0 }'
+}
+
+mwan3_clean_owned()
+{
+	local file id failed=0
+	mwan3_clean_rules "$((MM_BLACKHOLE+2000))" "$((MM_UNREACHABLE+2000))" || failed=1
+	# Use installation records even if the UCI sections were reordered or removed.
+	for file in "$MWAN3_STATUS_DIR"/table."$family".*; do
+		[ -f "$file" ] || continue
+		id=${file##*.}
+		case "$id" in ''|*[!0-9]*) return 1 ;; esac
+		logger -t mwan3 -p daemon.debug "cleanup family=$family table=$id proto=$MWAN3_PROTO"
+		mwan3_clean_rules "$((id+1000))" "$((id+2000))" "$((id+3000))" || failed=1
+		mwan3_clean_table "$id" || failed=1
+	done
+	return "$failed"
 }
 
 mwan3_set_general_iptables()
@@ -321,9 +362,9 @@ mwan3_set_general_iptables()
 		mwan3_push_update COMMIT
 		mwan3_push_update ""
 		if [ "$IPT" = "$IPT4" ]; then
-			error=$(echo "$update" | $IPT4R 2>&1) || LOG error "set_general_iptables: $error"
+			error=$(echo "$update" | $IPT4R 2>&1) || { LOG err "set_general_iptables: $error"; return 1; }
 		else
-			error=$(echo "$update" | $IPT6R 2>&1) || LOG error "set_general_iptables: $error"
+			error=$(echo "$update" | $IPT6R 2>&1) || { LOG err "set_general_iptables: $error"; return 1; }
 		fi
 	done
 }
@@ -382,7 +423,7 @@ mwan3_create_iface_iptables()
 
 	mwan3_push_update COMMIT
 	mwan3_push_update ""
-	error=$(echo "$update" | $IPTR 2>&1) || LOG error "create_iface_iptables: $error"
+	error=$(echo "$update" | $IPTR 2>&1) || { LOG err "create_iface_iptables: $error"; return 1; }
 
 }
 
@@ -435,7 +476,8 @@ mwan3_create_iface_route()
 		IP="$IP6"
 	fi
 
-	tbl=$($IP route list table $id 2>/dev/null)$'\n'
+	[ -f "$MWAN3_STATUS_DIR/active.$family.$id" ] || return 1
+	tbl=$($IP route list table $id proto "$MWAN3_PROTO" 2>/dev/null | sed -ne "$MWAN3_ROUTE_LINE_EXP")$'\n'
 	mwan3_update_dev_to_table
 	mwan3_get_routes | while read -r route_line; do
 		mwan3_route_line_dev "tid" "$route_line" "$family"
@@ -444,76 +486,57 @@ mwan3_create_iface_route()
 			# possible that routes are already in the table
 			# if 'connected' was called after 'ifup'
 			[ -n "$tbl" ] && [ -z "${tbl##*$route_line$'\n'*}" ] && continue
-			$IP route add table $id $route_line ||
+			$IP route add table $id $route_line proto "$MWAN3_PROTO" ||
 				LOG warn "failed to add $route_line to table $id"
 		fi
 
 	done
 }
 
-mwan3_delete_iface_route()
+mwan3_iface_table()
 {
-	local id family
-
 	config_get family "$1" family ipv4
 	mwan3_get_iface_id id "$1"
+	case "$id" in ''|0|*[!0-9]*) return 1 ;; esac
+	case "$family" in
+		ipv4) IP="$IP4" ;;
+		ipv6) [ "$NO_IPV6" -eq 0 ] || return 1; IP="$IP6" ;;
+		*) return 1 ;;
+	esac
+}
 
-	if [ -z "$id" ]; then
-		LOG warn "delete_iface_route: could not find table id for interface $1"
-		return 0
-	fi
-
-	if [ "$family" = "ipv4" ]; then
-		$IP4 route flush table "$id"
-	elif [ "$family" = "ipv6" ] && [ $NO_IPV6 -eq 0 ]; then
-		$IP6 route flush table "$id"
-	fi
+mwan3_delete_iface_route()
+{
+	local id family IP
+	mwan3_iface_table "$1" || return 0
+	[ -f "$MWAN3_STATUS_DIR/table.$family.$id" ] || return 0
+	mwan3_clean_table "$id" || { LOG err "ifdown cleanup failed family=$family table=$id"; return 1; }
 }
 
 mwan3_create_iface_rules()
 {
-	local id family IP
-
-	config_get family "$1" family ipv4
-	mwan3_get_iface_id id "$1"
-
-	[ -n "$id" ] || return 0
-
-	if [ "$family" = "ipv4" ]; then
-		IP="$IP4"
-	elif [ "$family" = "ipv6" ] && [ $NO_IPV6 -eq 0 ]; then
-		IP="$IP6"
-	else
-		return
-	fi
-
-	mwan3_delete_iface_rules "$1"
-
-	$IP rule add pref $((id+1000)) iif "$2" lookup "$id"
-	$IP rule add pref $((id+2000)) fwmark "$(mwan3_id2mask id MMX_MASK)/$MMX_MASK" lookup "$id"
-	$IP rule add pref $((id+3000)) fwmark "$(mwan3_id2mask id MMX_MASK)/$MMX_MASK" unreachable
+	local id family IP mark
+	mwan3_iface_table "$1" || return 1
+	# Record intent before the first mutation. An interrupted setup is still cleanable.
+	: > "$MWAN3_STATUS_DIR/table.$family.$id" || return 1
+	mwan3_delete_iface_rules "$1" || return 1
+	mark="$(mwan3_id2mask id MMX_MASK)/$MMX_MASK"
+	$IP rule add pref $((id+1000)) iif "$2" lookup "$id" protocol "$MWAN3_PROTO" &&
+	$IP rule add pref $((id+2000)) fwmark "$mark" lookup "$id" protocol "$MWAN3_PROTO" &&
+	$IP rule add pref $((id+3000)) fwmark "$mark" unreachable protocol "$MWAN3_PROTO" &&
+	touch "$MWAN3_STATUS_DIR/active.$family.$id" && return 0
+	LOG err "rule setup failed family=$family table=$id; rolling back"
+	mwan3_delete_iface_rules "$1" || LOG err "rule rollback pending family=$family table=$id"
+	return 1
 }
 
 mwan3_delete_iface_rules()
 {
-	local id family IP rule_id
-
-	config_get family "$1" family ipv4
-	mwan3_get_iface_id id "$1"
-
-	[ -n "$id" ] || return 0
-
-	if [ "$family" = "ipv4" ]; then
-		IP="$IP4"
-	elif [ "$family" = "ipv6" ] && [ $NO_IPV6 -eq 0 ]; then
-		IP="$IP6"
-	else
-		return
-	fi
-
-	for rule_id in $($IP rule list | awk '$1 % 1000 == '$id' && $1 > 1000 && $1 < 4000 {print substr($1,0,4)}'); do
-		$IP rule del pref $rule_id
-	done
+	local id family IP
+	mwan3_iface_table "$1" || return 0
+	[ -f "$MWAN3_STATUS_DIR/table.$family.$id" ] || return 0
+	rm -f "$MWAN3_STATUS_DIR/active.$family.$id" || return 1
+	mwan3_clean_rules "$((id+1000))" "$((id+2000))" "$((id+3000))"
 }
 
 mwan3_delete_iface_ipset_entries()
@@ -623,7 +646,7 @@ mwan3_set_policy()
 	fi
 	mwan3_push_update COMMIT
 	mwan3_push_update ""
-	error=$(echo "$update" | $IPTR 2>&1) || LOG error "set_policy ($1): $error"
+	error=$(echo "$update" | $IPTR 2>&1) || { LOG err "set_policy ($1): $error"; policy_failed=1; return 1; }
 
 }
 
@@ -672,9 +695,9 @@ mwan3_create_policies_iptables()
 		mwan3_push_update COMMIT
 		mwan3_push_update ""
 		if [ "$IPT" = "$IPT4" ]; then
-			error=$(echo "$update" | $IPT4R 2>&1) || LOG error "create_policies_iptables ($1): $error"
+			error=$(echo "$update" | $IPT4R 2>&1) || { LOG err "create_policies_iptables ($1): $error"; policy_failed=1; return 1; }
 		else
-			error=$(echo "$update" | $IPT6R 2>&1) || LOG error "create_policies_iptables ($1): $error"
+			error=$(echo "$update" | $IPT6R 2>&1) || { LOG err "create_policies_iptables ($1): $error"; policy_failed=1; return 1; }
 		fi
 	done
 
@@ -689,7 +712,9 @@ mwan3_create_policies_iptables()
 
 mwan3_set_policies_iptables()
 {
+	local policy_failed=0
 	config_foreach mwan3_create_policies_iptables policy
+	return "$policy_failed"
 }
 
 mwan3_set_sticky_iptables()
@@ -924,7 +949,7 @@ mwan3_set_user_rules()
 
 		mwan3_push_update COMMIT
 		mwan3_push_update ""
-		error=$(echo "$update" | $IPTR 2>&1) || LOG error "set_user_rules: $error"
+		error=$(echo "$update" | $IPTR 2>&1) || { LOG err "set_user_rules: $error"; return 1; }
 	done
 
 
