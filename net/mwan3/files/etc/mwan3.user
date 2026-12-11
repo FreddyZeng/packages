@@ -9,8 +9,11 @@
 # $INTERFACE: Name of the interface (e.g. "wan", "wan2", "wan3")
 # $DEVICE: Physical device name (empty on ifdown)
 
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+
 WATCHED_INTERFACES="wan wan2 wan3"
 LOCK_FILE="/var/lock/mwan3_user.lock"
+DIRTY_FILE="/var/run/mwan3_user_reload.dirty"
 
 interface_in_list() {
 	for i in $WATCHED_INTERFACES; do
@@ -26,15 +29,49 @@ case "$ACTION" in
 	connected|disconnected)
 		interface_in_list || exit 0
 		(
-			mkdir -p /var/lock 2>/dev/null
+			mkdir -p /var/lock /var/run 2>/dev/null
+			if printf '%s (%s)\n' "$INTERFACE" "$ACTION" > "${DIRTY_FILE}.tmp.$$" 2>/dev/null; then
+				mv -f "${DIRTY_FILE}.tmp.$$" "$DIRTY_FILE" 2>/dev/null || {
+					rm -f "${DIRTY_FILE}.tmp.$$"
+					: > "$DIRTY_FILE"
+				}
+			else
+				: > "$DIRTY_FILE"
+			fi
 			exec 9>"$LOCK_FILE"
 			flock -xn 9 2>/dev/null || exit 0
-			sleep 2
-			logger -t mwan3 "$INTERFACE ($ACTION): refreshing WAN-dependent services"
-			for svc in mosdns shadowsocksr zerotier cloudflared; do
-				[ -x "/etc/init.d/$svc" ] || continue
-				/etc/init.d/"$svc" enabled 2>/dev/null || continue
-				/etc/init.d/"$svc" reload 9>&- 1000>&- >/dev/null 2>&1 || true
+			iter=0
+			while :; do
+				while [ -f "$DIRTY_FILE" ] && [ "$iter" -lt 5 ]; do
+					sleep 2
+					rm -f "${DIRTY_FILE}.work"
+					if mv -f "$DIRTY_FILE" "${DIRTY_FILE}.work" 2>/dev/null; then
+						ev="$(cat "${DIRTY_FILE}.work" 2>/dev/null)"
+						rm -f "${DIRTY_FILE}.work"
+					else
+						rm -f "$DIRTY_FILE"
+						ev=""
+					fi
+					[ -n "$ev" ] || ev="$INTERFACE ($ACTION)"
+					iter=$((iter + 1))
+					logger -t mwan3 "$ev: refreshing WAN-dependent services (pass $iter)"
+					for svc in mosdns shadowsocksr zerotier cloudflared; do
+						[ -x "/etc/init.d/$svc" ] || continue
+						/etc/init.d/"$svc" enabled 2>/dev/null || continue
+						if [ "$svc" = "shadowsocksr" ]; then
+							[ -f /var/etc/ssrplus/stopped ] && continue
+							/etc/init.d/"$svc" restart 9>&- 1000>&- >/dev/null 2>&1 || true
+						else
+							/etc/init.d/"$svc" reload 9>&- 1000>&- >/dev/null 2>&1 || true
+						fi
+					done
+				done
+				flock -u 9 2>/dev/null || true
+				# Re-check after unlock to close the unlock-vs-dirty race window
+				if [ -f "$DIRTY_FILE" ] && [ "$iter" -lt 5 ] && flock -xn 9 2>/dev/null; then
+					continue
+				fi
+				break
 			done
 		) </dev/null >/dev/null 2>&1 1000>&- &
 		;;

@@ -253,6 +253,7 @@ adlist_update() {
         if \cp -a "$AD_TMPDIR"/* "$new_dir/"; then
             rm -f "$new_dir/.ad_source"
             if ! (
+                mkdir -p /var/lock 2>/dev/null
                 exec 6>/var/lock/mosdns_adlist_dir.lock
                 flock -x 6 2>/dev/null || true
                 if [ -d /etc/mosdns/rule/adlist ]; then

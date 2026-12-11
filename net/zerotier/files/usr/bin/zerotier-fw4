@@ -16,7 +16,7 @@ HAS_IP6TABLES=0
 command -v ip6tables >/dev/null 2>&1 && HAS_IP6TABLES=1
 
 HAS_IP6_NAT=0
-if [ "$HAS_IP6TABLES" -eq 1 ] && ip6tables -t nat -L POSTROUTING >/dev/null 2>&1; then
+if [ "$HAS_IP6TABLES" -eq 1 ] && ip6tables --wait=10 -t nat -L POSTROUTING >/dev/null 2>&1; then
 	HAS_IP6_NAT=1
 fi
 
@@ -41,7 +41,7 @@ add_ipt_rule() {
 	local tbl_str=""
 	[ -n "$table" ] && tbl_str="-t $table "
 
-	local line="${cmd} ${tbl_str}-C ${chain} $* -m comment --comment \"${comment}\" -j ${target} 2>/dev/null || ${cmd} ${tbl_str}-I ${chain} $* -m comment --comment \"${comment}\" -j ${target}"
+	local line="${cmd} --wait=10 ${tbl_str}-C ${chain} $* -m comment --comment \"${comment}\" -j ${target} 2>/dev/null || ${cmd} --wait=10 ${tbl_str}-I ${chain} $* -m comment --comment \"${comment}\" -j ${target}"
 
 	touch "$RULES_FILE"
 	if ! grep -Fqx "$line" "$RULES_FILE" 2>/dev/null; then
@@ -49,11 +49,11 @@ add_ipt_rule() {
 	fi
 
 	if [ -n "$table" ]; then
-		"$cmd" -t "$table" -C "$chain" "$@" -m comment --comment "$comment" -j "$target" 2>/dev/null || \
-			"$cmd" -t "$table" -I "$chain" "$@" -m comment --comment "$comment" -j "$target"
+		"$cmd" --wait=10 -t "$table" -C "$chain" "$@" -m comment --comment "$comment" -j "$target" 2>/dev/null || \
+			"$cmd" --wait=10 -t "$table" -I "$chain" "$@" -m comment --comment "$comment" -j "$target"
 	else
-		"$cmd" -C "$chain" "$@" -m comment --comment "$comment" -j "$target" 2>/dev/null || \
-			"$cmd" -I "$chain" "$@" -m comment --comment "$comment" -j "$target"
+		"$cmd" --wait=10 -C "$chain" "$@" -m comment --comment "$comment" -j "$target" 2>/dev/null || \
+			"$cmd" --wait=10 -I "$chain" "$@" -m comment --comment "$comment" -j "$target"
 	fi
 }
 
@@ -106,7 +106,7 @@ while getopts "i:s" arg; do
 		;;
 	s)
 		# 全局允许输入服务端口
-		[ "$(uci -q get zerotier.global.fw_allow_input)" = "1" ] || exit 2
+		[ "$(uci -q get zerotier.global.fw_allow_input)" = "1" ] || exit 0
 
 		# 等待 ZeroTier 服务启动并获取端口信息
 		wait=0

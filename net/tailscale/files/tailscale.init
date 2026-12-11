@@ -10,6 +10,7 @@ START=80
 PROGD=/usr/sbin/tailscaled
 HELPER=/usr/sbin/tailscale_helper
 MAGICDNS_FILE=/var/run/tailscale/magicdns
+EXIT_NODE_FW_STATE=/etc/tailscale/exit_node_fw_state
 
 service_triggers() {
 	procd_add_reload_trigger "tailscale"
@@ -136,6 +137,10 @@ service_stopped() {
 	local fw_mode=""
 	local MagicDNSSuffix=""
 	local idx opt val route index
+	local had_exit_node_fw_state=0
+	local default_forward_set="" default_forward_prev=""
+	local lan_wan_enabled_set="" lan_wan_enabled_prev=""
+	local fw_k="" fw_v=""
 
 	config_load tailscale
 	config_get fw_mode 'settings' 'fw_mode' 'iptables'
@@ -164,8 +169,36 @@ service_stopped() {
 		uci -q delete "$route"
 	done
 
-	index="$(uci show firewall 2>/dev/null | awk -F'[][]' '/^firewall\.@forwarding\[[0-9]+\]\.src='\''lan'\''$/ { s[$2]=1 } /^firewall\.@forwarding\[[0-9]+\]\.dest='\''wan'\''$/ { d[$2]=1 } END { for (k in s) if (k in d) { print k; exit } }')"
-	[ -n "$index" ] && uci -q delete "firewall.@forwarding[$index].enabled"
+	if [ -f "$EXIT_NODE_FW_STATE" ]; then
+		had_exit_node_fw_state=1
+		while IFS='=' read -r fw_k fw_v || [ -n "$fw_k" ]; do
+			case "$fw_k" in
+				default_forward_set) default_forward_set="$fw_v" ;;
+				default_forward_prev) default_forward_prev="$fw_v" ;;
+				lan_wan_enabled_set) lan_wan_enabled_set="$fw_v" ;;
+				lan_wan_enabled_prev) lan_wan_enabled_prev="$fw_v" ;;
+			esac
+		done < "$EXIT_NODE_FW_STATE"
+
+		if [ "$default_forward_set" = "1" ]; then
+			if [ -n "$default_forward_prev" ]; then
+				uci -q set "firewall.@defaults[0].forward=$default_forward_prev"
+			else
+				uci -q delete firewall.@defaults[0].forward
+			fi
+		fi
+
+		if [ "$lan_wan_enabled_set" = "1" ]; then
+			index="$(uci show firewall 2>/dev/null | awk -F'[][]' '/^firewall\.@forwarding\[[0-9]+\]\.src='\''lan'\''$/ { s[$2]=1 } /^firewall\.@forwarding\[[0-9]+\]\.dest='\''wan'\''$/ { d[$2]=1 } END { for (k in s) if (k in d) { print k; exit } }')"
+			if [ -n "$index" ]; then
+				if [ -n "$lan_wan_enabled_prev" ]; then
+					uci -q set "firewall.@forwarding[$index].enabled=$lan_wan_enabled_prev"
+				else
+					uci -q delete "firewall.@forwarding[$index].enabled"
+				fi
+			fi
+		fi
+	fi
 	uci -q delete firewall.tszone
 	uci -q delete firewall.ts_ac_lan
 	uci -q delete firewall.ts_ac_wan
@@ -174,7 +207,14 @@ service_stopped() {
 
 	[ -n "$(uci changes dhcp 2>/dev/null)" ] && uci commit dhcp && /etc/init.d/dnsmasq reload 1000>&- >/dev/null 2>&1
 	[ -n "$(uci changes network 2>/dev/null)" ] && uci commit network && /etc/init.d/network reload 1000>&- >/dev/null 2>&1
-	[ -n "$(uci changes firewall 2>/dev/null)" ] && uci commit firewall && /etc/init.d/firewall reload 1000>&- >/dev/null 2>&1
+	if [ -n "$(uci changes firewall 2>/dev/null)" ]; then
+		if uci commit firewall; then
+			[ "$had_exit_node_fw_state" -eq 1 ] && rm -f "$EXIT_NODE_FW_STATE"
+			/etc/init.d/firewall reload 1000>&- >/dev/null 2>&1
+		fi
+	elif [ "$had_exit_node_fw_state" -eq 1 ]; then
+		rm -f "$EXIT_NODE_FW_STATE"
+	fi
 
 	# Run cleanup AFTER procd_kill completes with matching firewall mode
 	TS_DEBUG_FIREWALL_MODE="$fw_mode" "$PROGD" --cleanup >/dev/null 2>&1 || true
