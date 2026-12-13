@@ -1,0 +1,227 @@
+--- a/app/dispatcher/default.go
++++ b/app/dispatcher/default.go
+@@ -472,6 +472,21 @@
+ 		return
+ 	}
+ 
++	if isPickRoute == 0 && handler.Tag() == "eqos-default" {
++		if vip := d.ohm.GetHandler("eqos-device-vip"); vip != nil {
++			reader, writer := link.Reader, link.Writer
++			ips := routingLink.GetSourceIPs()
++			admitted := deviceQoS.admit(ctx, ips, func() {
++				common.Interrupt(reader)
++				common.Interrupt(writer)
++			})
++			proxyCounts.record(ips, admitted, eqosLogInterval, emitEQOS)
++			if admitted {
++				handler = vip
++			}
++		}
++	}
++
+ 	if accessMessage := log.AccessMessageFromContext(ctx); accessMessage != nil {
+ 		if tag := handler.Tag(); tag != "" {
+ 			if inTag == "" {
+--- /dev/null
++++ b/app/dispatcher/eqos.go
+@@ -0,0 +1,200 @@
++package dispatcher
++
++import (
++	"context"
++	"fmt"
++	"net"
++	"os"
++	"strings"
++	"sync"
++	"time"
++)
++
++type eqosPolicy map[string]bool
++
++func parseEQOS(raw string) eqosPolicy {
++	if !strings.HasSuffix(raw, "\n") || len(raw) > 4095 {
++		return nil
++	}
++	p := make(eqosPolicy)
++	for _, field := range strings.Fields(raw) {
++		if len(field) < 3 || (field[:2] != "v:" && field[:2] != "l:") {
++			return nil
++		}
++		key := field[2:]
++		ip := net.ParseIP(key)
++		if ip.To4() == nil || ip.String() != key {
++			return nil
++		}
++		if _, dup := p[key]; dup {
++			return nil
++		}
++		p[key] = field[0] == 'v'
++	}
++	return p
++}
++
++func (p eqosPolicy) vip(ip net.IP) bool {
++	v := ip.To4()
++	if p == nil || v == nil {
++		return false
++	}
++	if vip, ok := p[v.String()]; ok {
++		return vip
++	}
++	return v[0] == 192 && v[1] == 168 && v[2] >= 110 && v[2] <= 119 && v[3] >= 10 && v[3] <= 39
++}
++
++type eqosSession struct {
++	ip     net.IP
++	done   <-chan struct{}
++	revoke func()
++}
++
++type eqosMonitor struct {
++	mu       sync.Mutex
++	read     func() string
++	interval time.Duration
++	raw      string
++	policy   eqosPolicy
++	active   map[*eqosSession]struct{}
++	running  bool
++}
++
++const eqosDir = "/sys/module/mtk_eqos_policy/parameters/"
++
++var deviceQoS = eqosMonitor{interval: time.Second, read: func() string {
++	f, err := os.Open(eqosDir + "proxy_devices")
++	if err != nil {
++		return ""
++	}
++	defer f.Close()
++	var buf [4096]byte
++	n, err := f.Read(buf[:])
++	if err != nil {
++		return ""
++	}
++	return string(buf[:n])
++}}
++
++// sysfs returns a single RCU snapshot. Read on dispatch, never per packet.
++func (m *eqosMonitor) snapshot() eqosPolicy {
++	raw := m.read()
++	if raw != m.raw {
++		m.raw = raw
++		m.policy = parseEQOS(raw)
++	}
++	return m.policy
++}
++
++func (m *eqosMonitor) admit(ctx context.Context, ips []net.IP, revoke func()) bool {
++	if len(ips) != 1 || ips[0].To4() == nil || ctx.Done() == nil || ctx.Err() != nil {
++		return false
++	}
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	if len(m.active) >= 8192 || !m.snapshot().vip(ips[0]) {
++		return false
++	}
++	if m.active == nil {
++		m.active = make(map[*eqosSession]struct{})
++	}
++	s := &eqosSession{append(net.IP(nil), ips[0]...), ctx.Done(), revoke}
++	m.active[s] = struct{}{}
++	if !m.running {
++		m.running = true
++		go m.watch()
++	}
++	return true
++}
++
++// One bounded watcher per process. Mux dispatch can return before a stream
++// finishes. Interrupt only the logical stream, never the shared transport.
++func (m *eqosMonitor) watch() {
++	ticker := time.NewTicker(m.interval)
++	defer ticker.Stop()
++	for range ticker.C {
++		var revoked []*eqosSession
++		m.mu.Lock()
++		p := m.snapshot()
++		for s := range m.active {
++			select {
++			case <-s.done:
++				delete(m.active, s)
++			default:
++				if p != nil && !p.vip(s.ip) {
++					delete(m.active, s)
++					revoked = append(revoked, s)
++				}
++			}
++		}
++		idle := len(m.active) == 0
++		if idle {
++			m.running = false
++		}
++		m.mu.Unlock()
++		for _, s := range revoked {
++			select {
++			case <-s.done:
++			default:
++				s.revoke()
++			}
++		}
++		if idle {
++			return
++		}
++	}
++}
++
++var proxyCounts eqosCounts
++
++const eqosLogInterval = time.Minute
++
++// Count logical streams only. No client address, destination or session context
++// is retained. Only one timer is armed per process, and none when idle.
++type eqosCounts struct {
++	mu      sync.Mutex
++	pending bool
++	count   [4]uint64
++}
++
++func (m *eqosCounts) record(ips []net.IP, vip bool, interval time.Duration, emit func([4]uint64)) {
++	kind := 3
++	if len(ips) == 1 {
++		if ips[0].To4() != nil {
++			kind = 1
++			if vip {
++				kind = 0
++			}
++		} else if ips[0].To16() != nil {
++			kind = 2
++		}
++	}
++	m.mu.Lock()
++	m.count[kind]++
++	if !m.pending {
++		m.pending = true
++		time.AfterFunc(interval, func() {
++			m.mu.Lock()
++			batch := m.count
++			m.count = [4]uint64{}
++			m.pending = false
++			m.mu.Unlock()
++			emit(batch)
++		})
++	}
++	m.mu.Unlock()
++}
++
++// Use OpenWrt's bounded logd ring. No retry, disk file or network fallback.
++func emitEQOS(c [4]uint64) {
++	conn, err := net.DialTimeout("unixgram", "/dev/log", 100*time.Millisecond)
++	if err != nil {
++		return
++	}
++	defer conn.Close()
++	if err = conn.SetWriteDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
++		return
++	}
++	fmt.Fprintf(conn, "<30>n60-proxy: window_s=60 vip4=%d ordinary4=%d ipv6_no_identity=%d unknown=%d pid=%d end=%d", c[0], c[1], c[2], c[3], os.Getpid(), time.Now().Unix())
++}

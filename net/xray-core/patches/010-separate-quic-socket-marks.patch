@@ -1,0 +1,63 @@
+--- a/transport/internet/quic/dialer.go
++++ b/transport/internet/quic/dialer.go
+@@ -42,9 +42,16 @@
+ 	return conn, nil
+ }
+ 
++// A QUIC socket has a single SO_MARK. Sharing it between handlers would
++// give a normal client the priority of the first stream (or vice versa).
++type connectionKey struct {
++	dest net.Destination
++	mark int32
++}
++
+ type clientConnections struct {
+ 	access  sync.Mutex
+-	conns   map[net.Destination][]*connectionContext
++	conns   map[connectionKey][]*connectionContext
+ 	cleanup *task.Periodic
+ }
+ 
+@@ -90,7 +97,7 @@
+ 		return nil
+ 	}
+ 
+-	newConnMap := make(map[net.Destination][]*connectionContext)
++	newConnMap := make(map[connectionKey][]*connectionContext)
+ 
+ 	for dest, conns := range s.conns {
+ 		conns = removeInactiveConnections(conns)
+@@ -108,13 +115,14 @@
+ 	defer s.access.Unlock()
+ 
+ 	if s.conns == nil {
+-		s.conns = make(map[net.Destination][]*connectionContext)
++		s.conns = make(map[connectionKey][]*connectionContext)
+ 	}
+ 
+ 	dest := net.DestinationFromAddr(destAddr)
++	key := connectionKey{dest: dest, mark: sockopt.GetMark()}
+ 
+ 	var conns []*connectionContext
+-	if s, found := s.conns[dest]; found {
++	if s, found := s.conns[key]; found {
+ 		conns = s
+ 	}
+ 
+@@ -169,14 +177,14 @@
+ 		conn:    conn,
+ 		rawConn: sysConn,
+ 	}
+-	s.conns[dest] = append(conns, context)
++	s.conns[key] = append(conns, context)
+ 	return context.openStream(destAddr)
+ }
+ 
+ var client clientConnections
+ 
+ func init() {
+-	client.conns = make(map[net.Destination][]*connectionContext)
++	client.conns = make(map[connectionKey][]*connectionContext)
+ 	client.cleanup = &task.Periodic{
+ 		Interval: time.Minute,
+ 		Execute:  client.cleanConnections,

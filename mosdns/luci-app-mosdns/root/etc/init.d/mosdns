@@ -31,6 +31,7 @@ DUMP_FILE_DEFAULT=/usr/share/mosdns/cache.dump
 MOSDNS_SCRIPT=/usr/share/mosdns/mosdns.sh
 MOSDNS_LOCK=/var/lock/mosdns_init.lock
 MOSDNS_REDIRECT=/var/run/mosdns.redirect
+MOSDNS_STOPPED=/var/run/mosdns.stopped
 BOOT_DIAG_LOG=/var/log/boot_net_diag.log
 
 mosdns_diag_log() {
@@ -867,12 +868,24 @@ v2dat_dump() {
 	$MOSDNS_SCRIPT v2dat_dump
 }
 
+# The procd service lock serializes lifecycle intent and recovery. Release an
+# earlier stop before detaching dnsmasq, which can fail or be interrupted.
+mosdns_resume() {
+	[ "${enabled:-0}" = 1 ] || return 0
+	rm -f "$MOSDNS_STOPPED" || {
+		mosdns_diag_log "ERROR: cannot clear explicit stop marker"
+		mosdns_unlock
+		exit 1
+	}
+}
+
 start_service() {
 	_MOSDNS_INSTANCE_STARTED=0
 	_MOSDNS_START_RC=1
 	mosdns_lock || exit 1
 	config_load "mosdns" || { mosdns_unlock; exit 1; }
 	config_foreach get_config "mosdns"
+	mosdns_resume
 	# rc.common submits the service set even if start_service returns failure.
 	# A direct start can remove or replace an existing listener just like stop.
 	mosdns_redirect "" || {
@@ -976,6 +989,13 @@ service_started() {
 				mosdns_redirect "" || return 1
 			fi
 			mkdir -p /var/run 2>/dev/null
+			# Keep the WAN resolver set actually consumed by generate_config.
+			if [ "$CONF" = /var/etc/mosdns.json ] && [ "${custom_local_dns:-0}" != 1 ]; then
+				printf '%s\n' "$local_dns" > /var/run/mosdns.wan-dns ||
+					mosdns_diag_log "WARN: cannot record active WAN DNS"
+			else
+				rm -f /var/run/mosdns.wan-dns
+			fi
 			touch /var/run/mosdns.started 2>/dev/null || true
 			mosdns_diag_log "service_started: mosdns ready on :$port"
 			return 0
@@ -994,6 +1014,17 @@ stop_service() {
 	mosdns_lock || exit 1
 	config_load "mosdns"
 	config_foreach get_config "mosdns"
+	# restart/reload also call stop_service; never suppress recovery for them.
+	case "$action" in
+		stop|shutdown)
+			printf '%s\n' pending > "$MOSDNS_STOPPED" || {
+				mosdns_diag_log "ERROR: cannot record explicit stop"
+				mosdns_unlock
+				exit 1
+			}
+			;;
+		restart|reload) mosdns_resume ;;
+	esac
 	mosdns_diag_log "stop_service: enabled=${enabled:-0}"
 	mosdns_redirect "" || {
 		mosdns_diag_log "ERROR: stop deferred until dnsmasq releases redirect"
@@ -1004,4 +1035,19 @@ stop_service() {
 		delcron
 	fi
 	mosdns_unlock
+}
+
+# rc.common invokes this after procd_kill. Keep retry intent until deletion
+# succeeds or procd reports that the service is already absent.
+service_stopped() {
+	case "${PROCD_LAST_UBUS_RC:-1}" in
+		0|4) ;;
+		*)
+			mosdns_diag_log "ERROR: procd stop failed rc=${PROCD_LAST_UBUS_RC:-unknown}"
+			return 1
+			;;
+	esac
+	case "$action" in
+		stop|shutdown) : > "$MOSDNS_STOPPED" ;;
+	esac
 }

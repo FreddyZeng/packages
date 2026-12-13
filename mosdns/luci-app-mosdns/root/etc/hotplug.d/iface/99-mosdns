@@ -3,6 +3,7 @@
 
 BOOT_DIAG_LOG="/var/log/boot_net_diag.log"
 HOTPLUG_LOCK="/var/lock/mosdns_hotplug.lock"
+IFUP_PENDING=/var/run/mosdns.ifup.pending
 BOOT_MARKER="/var/run/mosdns.started"
 
 log_diag() {
@@ -73,19 +74,14 @@ if is_mosdns_ready "$listen_port"; then
 	mosdns_running=1
 fi
 
-# Early-boot / startup-window guard: skip racing with S90mosdns before initial
-# port readiness completes (or while init.d/mosdns holds its startup lock).
+# Before the first init invocation, S90mosdns will read the current WAN
+# settings itself. After init creates its lock it may already have sampled
+# DNS, so queue a comparison even if the first listener is not ready yet.
 uptime_sec="$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0)"
-if [ "$mosdns_running" -eq 0 ] && [ ! -f "$BOOT_MARKER" ] && [ "${uptime_sec:-0}" -lt 25 ]; then
+if [ "$mosdns_running" -eq 0 ] && [ ! -f "$BOOT_MARKER" ] && [ "${uptime_sec:-0}" -lt 25 ] &&
+	{ [ "$custom_local_dns" = 1 ] || [ ! -e /var/lock/mosdns_init.lock ]; }; then
 	log_diag "skip early-boot ifup iface=$INTERFACE dev=$DEVICE (uptime=${uptime_sec}s, mosdns not ready on :$listen_port yet)"
 	exit 0
-fi
-
-if [ -f /var/lock/mosdns_init.lock ] && command -v flock >/dev/null 2>&1; then
-	if ! ( exec 7>/var/lock/mosdns_init.lock && flock -xn 7 ) 2>/dev/null; then
-		log_diag "skip ifup iface=$INTERFACE dev=$DEVICE: mosdns init lock busy (startup/restart in progress)"
-		exit 0
-	fi
 fi
 
 # If MosDNS is already healthy and using custom static local DNS, do NOT interrupt it
@@ -95,16 +91,74 @@ if [ "$mosdns_running" -eq 1 ] && [ "$custom_local_dns" = "1" ]; then
 	exit 0
 fi
 
-(
-	mkdir -p /var/lock 2>/dev/null
-	exec 8>"$HOTPLUG_LOCK"
-	if ! flock -xn 8 2>/dev/null; then
-		log_diag "coalesce duplicate ifup restart iface=$INTERFACE dev=$DEVICE (hotplug restart already pending/running)"
+# Run each decision in a subshell so the procd descriptor is released
+# before consuming another event. Never wait for procd in hotplug-call.
+process_ifup() (
+	log_diag "queue async restart on ifup iface=$INTERFACE dev=$DEVICE (running=$mosdns_running port=$listen_port custom_local_dns=${custom_local_dns:-0})"
+	# Debounce rapid multi-interface up bursts; hold lock through restart so duplicate bursts coalesce
+	sleep 2 || { log_diag "debounce interrupted iface=$INTERFACE"; exit 75; }
+
+	# rc.common reuses fd 1000 in procd_lock. Keep it across the decision
+	# and restart, so stop cannot slip between the final check and dispatch.
+	exec 1000>/var/lock/procd_mosdns.lock
+	tries=0
+	while ! flock -xn 1000; do
+		if [ "$tries" -ge 45 ]; then
+			log_diag "ERROR: ifup iface=$INTERFACE timed out waiting for procd; retry pending"
+			exit 75
+		fi
+		tries=$((tries+1))
+		sleep 1 || exit 75
+	done
+	# Events before this point are covered by the fresh read below. Anything
+	# arriving during DNS resolution or restart requests another pass.
+	rm -f "$IFUP_PENDING" || exit 75
+	if [ "$(uci -q get mosdns.config.enabled)" != 1 ] || [ -e /var/run/mosdns.stopped ]; then
+		log_diag "cancel ifup iface=$INTERFACE: disabled or explicitly stopped"
 		exit 0
 	fi
-	log_diag "trigger async restart on ifup iface=$INTERFACE dev=$DEVICE (running=$mosdns_running port=$listen_port custom_local_dns=${custom_local_dns:-0})"
-	# Debounce rapid multi-interface up bursts; hold lock through restart so duplicate bursts coalesce
-	sleep 2
-	/etc/init.d/mosdns restart 8>&- 9>&- 1000>&-
+	listen_port="$(get_listen_port)"
+	custom_local_dns="$(uci -q get mosdns.config.custom_local_dns)"
+	if is_mosdns_ready "$listen_port"; then
+		if [ "$custom_local_dns" = 1 ]; then
+			log_diag "cancel ifup iface=$INTERFACE: static listener ready on :$listen_port"
+			exit 0
+		fi
+		if [ -s /var/run/mosdns.wan-dns ]; then
+			wan_dns="$(/usr/share/mosdns/mosdns.sh dns)"
+			if [ -n "$wan_dns" ] && [ "$wan_dns" = "$(cat /var/run/mosdns.wan-dns)" ]; then
+				log_diag "cancel ifup iface=$INTERFACE: listener already uses current WAN DNS"
+				exit 0
+			fi
+		fi
+	fi
+	log_diag "restart begin iface=$INTERFACE port=$listen_port custom_local_dns=${custom_local_dns:-0}"
+	/etc/init.d/mosdns restart 8>&- 9>&-
+	rc=$?
+	if [ "$rc" -ne 0 ]; then
+		log_diag "restart failed rc=$rc iface=$INTERFACE"
+		exit "$rc"
+	fi
+	log_diag "restart completed iface=$INTERFACE"
+)
+
+(
+	mkdir -p /var/lock /var/run || exit 1
+	: > "$IFUP_PENDING" || exit 1
+	while [ -e "$IFUP_PENDING" ]; do
+		exec 8>"$HOTPLUG_LOCK"
+		if ! flock -xn 8; then
+			log_diag "coalesce ifup iface=$INTERFACE: worker active"
+			exit 0
+		fi
+		[ -e "$IFUP_PENDING" ] || exit 0
+		process_ifup
+		rc=$?
+		# Release before checking for more work. A racing sender either
+		# acquires the lock itself or leaves its marker for this worker.
+		exec 8>&-
+		[ "$rc" != 75 ] || exit 75
+		[ -e "$IFUP_PENDING" ] || exit "$rc"
+	done
 ) </dev/null >/dev/null 2>&1 &
 exit 0
